@@ -27,7 +27,7 @@ niffler = { version = "3.0", default-features = false, features = [
 paraseq = { version = "0.6", default-features = false, features = ["niffler"] }
 rayon = { version = "1.12", optional = true }
 sysinfo = "0.40"
-sirocco = "0.3"
+sirocco = "0.4"
 zstd = "0.14"
 zefiro = "1.0"
 

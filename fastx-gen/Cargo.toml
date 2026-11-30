@@ -25,5 +25,4 @@ cli = ["dep:clap"]
 name = "fastx-gen"
 path = "src/main.rs"
 bench = false
-test = false
 required-features = ["cli"]

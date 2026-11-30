@@ -25,15 +25,15 @@ niffler = { version = "3.0", default-features = false, features = [
     "zstd",
 ] }
 paraseq = { version = "0.6", default-features = false, features = ["niffler"] }
-rayon = "1.12"
+rayon = { version = "1.12", optional = true }
 sysinfo = "0.40"
-simd-minimizers = { version = "3.0", features = ["scalar"], optional = true }
 sirocco = "0.3"
 zstd = "0.14"
 zefiro = "1.0"
 
-[package.metadata.cargo-machete]
-ignored = ["simd-minimizers"]
+[dev-dependencies]
+rayon = "1.12"
+simd-minimizers = { version = "3.0", features = ["scalar"] }
 
 [lib]
 name = "bench"
@@ -64,9 +64,7 @@ test = false
 perf-event2 = "0.7"
 
 [features]
-simd-minimizers = ["helicase/packed-seq", "dep:simd-minimizers"]
-sirocco = ["helicase/gz"]
+sirocco = ["helicase/gz", "dep:rayon"]
 
 [[example]]
 name = "simd_mini"
-required-features = ["simd-minimizers"]

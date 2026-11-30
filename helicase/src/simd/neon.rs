@@ -66,12 +66,20 @@ pub fn bitpack_dna<const CONFIG: Config>(v: uint8x16x4_t) -> Bitmask {
         }
 
         if flag_is_set(CONFIG, COMPUTE_DNA_PACKED) {
-            let bitpacked = vsriq_n_u8(
-                vsriq_n_u8(shift_5.3, shift_5.2, 2),
-                vsriq_n_u8(shift_5.1, shift_5.0, 2),
-                4,
+            // Inline asm prevents LLVM from folding `(v << 5) >> 2` into `(v << 3) & 0x30`,
+            // which breaks `sri` matching and expands 3 instructions into 7 + 2 constants.
+            let mut b3 = shift_5.3;
+            core::arch::asm!(
+                "sri {b3:v}.16b, {b2:v}.16b, #2",
+                "sri {b1:v}.16b, {b0:v}.16b, #2",
+                "sri {b3:v}.16b, {b1:v}.16b, #4",
+                b3 = inout(vreg) b3,
+                b2 = in(vreg) shift_5.2,
+                b1 = inout(vreg) shift_5.1 => _,
+                b0 = in(vreg) shift_5.0,
+                options(pure, nomem, nostack),
             );
-            mask.two_bits = transmute(bitpacked);
+            mask.two_bits = transmute(b3);
         }
 
         if flag_is_set(
@@ -84,7 +92,7 @@ pub fn bitpack_dna<const CONFIG: Config>(v: uint8x16x4_t) -> Bitmask {
             {
                 let all_and = vandq_u8(vandq_u8(eq.0, eq.1), vandq_u8(eq.2, eq.3));
                 if vminvq_u8(all_and) != 0xFF {
-                    mask.is_dna = movemask_64(eq);
+                    mask.is_dna = movemask_64_cold(eq);
                 }
             } else {
                 let mask_actg = movemask_64(eq);
@@ -173,15 +181,30 @@ where
 fn movemask_64(v: uint8x16x4_t) -> u64 {
     // https://stackoverflow.com/questions/74722950/convert-vector-compare-mask-into-bit-mask-in-aarch64-simd-or-arm-neon/74748402#74748402
     unsafe {
-        let acc = vsriq_n_u8(vsriq_n_u8(v.3, v.2, 1), vsriq_n_u8(v.1, v.0, 1), 2);
+        let mut a3 = v.3;
+        core::arch::asm!(
+            "sri {a3:v}.16b, {a2:v}.16b, #1",
+            "sri {a1:v}.16b, {a0:v}.16b, #1",
+            "sri {a3:v}.16b, {a1:v}.16b, #2",
+            "sri {a3:v}.16b, {a3:v}.16b, #4",
+            a3 = inout(vreg) a3,
+            a2 = in(vreg) v.2,
+            a1 = inout(vreg) v.1 => _,
+            a0 = in(vreg) v.0,
+            options(pure, nomem, nostack),
+        );
         vget_lane_u64(
-            vreinterpret_u64_u8(vshrn_n_u16(
-                vreinterpretq_u16_u8(vsriq_n_u8(acc, acc, 4)),
-                4,
-            )),
+            vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(a3), 4)),
             0,
         )
     }
+}
+
+// Prevents LLVM from speculating `movemask_64` outside the `vminvq_u8 != 0xFF` branch.
+#[cold]
+#[inline(never)]
+fn movemask_64_cold(v: uint8x16x4_t) -> u64 {
+    movemask_64(v)
 }
 
 /// Movemask for 4 contiguous 16-byte vector lanes (from `vld1q_u8` / `ldp`).

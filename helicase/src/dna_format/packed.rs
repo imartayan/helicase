@@ -98,16 +98,8 @@ impl PackedDNA {
     #[inline(always)]
     fn ensure_spare(&mut self, additional_words: usize) {
         if self.bits.len() + (additional_words + MARGIN) * WORD_BYTES > self.bits.capacity() {
-            self.grow(additional_words);
+            grow_bits(&mut self.bits, &mut self.init_bytes, additional_words);
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self, additional_words: usize) {
-        self.bits.reserve((additional_words + MARGIN) * WORD_BYTES);
-        // A reallocation only preserves the bytes in `0..len`.
-        self.init_bytes = self.bits.len();
     }
 
     /// Reserves room for at least `additional_bases` more bases.
@@ -167,7 +159,7 @@ impl PackedDNA {
     }
 
     // Packs blocks `start..q`, stops at the first one with a non-ACTG base with `SPLIT_NON_ACTG`.
-    // Returns the index of the first block not packed.
+    // Returns the index of the first block not packed. Caller must have reserved space for `q - start` blocks.
     #[inline(always)]
     pub(crate) fn pack_blocks<const CONFIG: crate::config::Config>(
         &mut self,
@@ -179,7 +171,10 @@ impl PackedDNA {
         if max_blocks == 0 {
             return q;
         }
-        self.ensure_spare(2 * max_blocks);
+        assert!(64 * q <= data.len());
+        debug_assert!(
+            self.bits.len() + (2 * max_blocks + MARGIN) * WORD_BYTES <= self.bits.capacity()
+        );
         let rem = self.num_bits % BITS_PER_BLOCK;
         let start_len = self.num_words();
         let mut done = 0;
@@ -187,7 +182,9 @@ impl PackedDNA {
             let mut p = self.word_ptr(start_len);
             if rem == 0 {
                 for k in start..q {
-                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(&data[64 * k..64 * (k + 1)]);
+                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(
+                        data.get_unchecked(64 * k..64 * (k + 1)),
+                    );
                     if crate::config::advanced::flag_is_set(
                         CONFIG,
                         crate::config::advanced::SPLIT_NON_ACTG,
@@ -204,7 +201,9 @@ impl PackedDNA {
                 let inv = BITS_PER_BLOCK - rem;
                 let mut cur = self.cur;
                 for k in start..q {
-                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(&data[64 * k..64 * (k + 1)]);
+                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(
+                        data.get_unchecked(64 * k..64 * (k + 1)),
+                    );
                     if crate::config::advanced::flag_is_set(
                         CONFIG,
                         crate::config::advanced::SPLIT_NON_ACTG,
@@ -407,6 +406,14 @@ impl fmt::Display for PackedDNA {
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_bits(bits: &mut Vec<u8>, init_bytes: &mut usize, additional_words: usize) {
+    bits.reserve((additional_words + MARGIN) * WORD_BYTES);
+    // A reallocation only preserves the bytes in `0..len`.
+    *init_bytes = bits.len();
 }
 
 #[cfg(test)]

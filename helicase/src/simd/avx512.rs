@@ -8,7 +8,7 @@ use core::mem::transmute;
 const LINE_FEED: __m512i = unsafe { transmute([b'\n'; 64]) };
 const ASCII_N: __m512i = unsafe { transmute([b'N'; 64]) };
 const LUT_ACTG: __m512i =
-    unsafe { transmute(*b"A_C_T_G_________A_C_T_G_________A_C_T_G_________A_C_T_G_________") };
+    unsafe { transmute(*b" A CT  G         A CT  G         A CT  G         A CT  G        ") };
 
 #[inline(always)]
 pub fn load(buf: &[u8]) -> __m512i {
@@ -63,14 +63,10 @@ pub fn bitpack_dna<const CONFIG: Config>(v: __m512i) -> Bitmask {
             CONFIG,
             SPLIT_NON_ACTG | COMPUTE_MASK_NON_ACTG | COMPUTE_MASK_N,
         ) {
-            let mask_two_bits = _mm512_set1_epi8(0b110i8);
             let mask_upper = _mm512_set1_epi8(0b11011111u8 as i8);
             let uv = _mm512_and_si512(v, mask_upper);
 
-            let mask_actg = _mm512_cmpeq_epi8_mask(
-                _mm512_shuffle_epi8(LUT_ACTG, _mm512_and_si512(v, mask_two_bits)),
-                uv,
-            );
+            let mask_actg = _mm512_cmpeq_epi8_mask(_mm512_shuffle_epi8(LUT_ACTG, v), uv);
             if flag_is_set(CONFIG, SPLIT_NON_ACTG) {
                 mask.is_dna = mask_actg;
             }

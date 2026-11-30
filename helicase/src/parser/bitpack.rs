@@ -215,10 +215,11 @@ impl DnaBitpackers {
         curr_pos += 64 * q;
 
         if r > 0 {
-            let mut tmp = [b'A'; 64];
+            let mut tmp;
             let block = if curr_pos + 64 <= data.len() {
                 &data[curr_pos..curr_pos + 64]
             } else {
+                tmp = [b'A'; 64];
                 tmp[..r].copy_from_slice(&data[curr_pos..curr_pos + r]);
                 &tmp
             };

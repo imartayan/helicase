@@ -7,7 +7,7 @@ use core::mem::transmute;
 
 const LINE_FEED: __m128i = unsafe { transmute([b'\n'; 16]) };
 const ASCII_N: __m128i = unsafe { transmute([b'N'; 16]) };
-const LUT_ACTG: __m128i = unsafe { transmute(*b"A_C_T_G_________") };
+const LUT_ACTG: __m128i = unsafe { transmute(*b" A CT  G        ") };
 
 type Vectors = (__m128i, __m128i, __m128i, __m128i);
 
@@ -110,7 +110,6 @@ pub fn bitpack_dna<const CONFIG: Config>((v1, v2, v3, v4): Vectors) -> Bitmask {
             CONFIG,
             SPLIT_NON_ACTG | COMPUTE_MASK_NON_ACTG | COMPUTE_MASK_N,
         ) {
-            let mask_two_bits = _mm_set1_epi8(0b110i8);
             let mask_upper = _mm_set1_epi8(0b11011111u8 as i8);
             let uv1 = _mm_and_si128(v1, mask_upper);
             let uv2 = _mm_and_si128(v2, mask_upper);
@@ -118,22 +117,10 @@ pub fn bitpack_dna<const CONFIG: Config>((v1, v2, v3, v4): Vectors) -> Bitmask {
             let uv4 = _mm_and_si128(v4, mask_upper);
 
             let mask_actg = movemask_64(
-                _mm_cmpeq_epi8(
-                    _mm_shuffle_epi8(LUT_ACTG, _mm_and_si128(v1, mask_two_bits)),
-                    uv1,
-                ),
-                _mm_cmpeq_epi8(
-                    _mm_shuffle_epi8(LUT_ACTG, _mm_and_si128(v2, mask_two_bits)),
-                    uv2,
-                ),
-                _mm_cmpeq_epi8(
-                    _mm_shuffle_epi8(LUT_ACTG, _mm_and_si128(v3, mask_two_bits)),
-                    uv3,
-                ),
-                _mm_cmpeq_epi8(
-                    _mm_shuffle_epi8(LUT_ACTG, _mm_and_si128(v4, mask_two_bits)),
-                    uv4,
-                ),
+                _mm_cmpeq_epi8(_mm_shuffle_epi8(LUT_ACTG, v1), uv1),
+                _mm_cmpeq_epi8(_mm_shuffle_epi8(LUT_ACTG, v2), uv2),
+                _mm_cmpeq_epi8(_mm_shuffle_epi8(LUT_ACTG, v3), uv3),
+                _mm_cmpeq_epi8(_mm_shuffle_epi8(LUT_ACTG, v4), uv4),
             );
             if flag_is_set(CONFIG, SPLIT_NON_ACTG) {
                 mask.is_dna = mask_actg;

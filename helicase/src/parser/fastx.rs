@@ -34,24 +34,77 @@ use alloc::boxed::Box;
 /// # #[cfg(not(feature = "std"))]
 /// # fn main() {}
 /// ```
-pub struct FastxParser<'a, const CONFIG: Config>(Box<dyn HelicaseParserIter + Send + 'a>);
+pub struct FastxParser<'a, const CONFIG: Config>(InnerParser<'a, CONFIG>);
+
+enum InnerParser<'a, const CONFIG: Config> {
+    FastaSlice(Box<FastaParser<'a, CONFIG, SliceInput<'a>>>),
+    FastqSlice(Box<FastqParser<'a, CONFIG, SliceInput<'a>>>),
+    #[cfg(feature = "std")]
+    FastaFile(Box<FastaParser<'static, CONFIG, FileInput>>),
+    #[cfg(feature = "std")]
+    FastqFile(Box<FastqParser<'static, CONFIG, FileInput>>),
+    Dyn(Box<dyn HelicaseParserIter + Send + 'a>),
+}
+
+macro_rules! dispatch {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match &$self.0 {
+            InnerParser::FastaSlice(p) => p.$method($($arg),*),
+            InnerParser::FastqSlice(p) => p.$method($($arg),*),
+            #[cfg(feature = "std")]
+            InnerParser::FastaFile(p) => p.$method($($arg),*),
+            #[cfg(feature = "std")]
+            InnerParser::FastqFile(p) => p.$method($($arg),*),
+            InnerParser::Dyn(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! dispatch_mut {
+    ($self:expr, $method:ident $(, $arg:expr)*) => {
+        match &mut $self.0 {
+            InnerParser::FastaSlice(p) => p.$method($($arg),*),
+            InnerParser::FastqSlice(p) => p.$method($($arg),*),
+            #[cfg(feature = "std")]
+            InnerParser::FastaFile(p) => p.$method($($arg),*),
+            #[cfg(feature = "std")]
+            InnerParser::FastqFile(p) => p.$method($($arg),*),
+            InnerParser::Dyn(p) => p.$method($($arg),*),
+        }
+    };
+}
 
 impl<'a, const CONFIG: Config> FastxParser<'a, CONFIG> {
+    fn detect_format<I: InputData<'a>>(input: &I) -> Result<Format> {
+        if input.buffer().is_empty() {
+            Ok(Format::Fasta)
+        } else {
+            Format::try_from_byte(input.first_byte())
+        }
+    }
+
     /// Creates a parser reading `slice`, without transparent decompression.
     #[inline(always)]
     pub fn from_slice(slice: &'a [u8]) -> Result<Self> {
-        Self::new(SliceInput::new(slice))
+        let input = SliceInput::new(slice);
+        match Self::detect_format(&input)? {
+            Format::Fasta => Ok(Self(InnerParser::FastaSlice(Box::new(FastaParser::new(
+                input,
+            )?)))),
+            Format::Fastq => Ok(Self(InnerParser::FastqSlice(Box::new(FastqParser::new(
+                input,
+            )?)))),
+        }
     }
 
     fn new<I: InputData<'a> + Send + 'a>(input: I) -> Result<Self> {
-        let format = if input.buffer().is_empty() {
-            Format::Fasta
-        } else {
-            Format::try_from_byte(input.first_byte())?
-        };
-        match format {
-            Format::Fasta => Ok(Self(Box::new(FastaParser::<CONFIG, I>::new(input)?))),
-            Format::Fastq => Ok(Self(Box::new(FastqParser::<CONFIG, I>::new(input)?))),
+        match Self::detect_format(&input)? {
+            Format::Fasta => Ok(Self(InnerParser::Dyn(Box::new(
+                FastaParser::<CONFIG, I>::new(input)?,
+            )))),
+            Format::Fastq => Ok(Self(InnerParser::Dyn(Box::new(
+                FastqParser::<CONFIG, I>::new(input)?,
+            )))),
         }
     }
 }
@@ -61,7 +114,15 @@ impl<'a, const CONFIG: Config> FastxParser<'a, CONFIG> {
     /// Creates a parser reading from `path`, with transparent decompression.
     #[inline(always)]
     pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
-        Self::new(FileInput::open(path)?)
+        let input = FileInput::open(path)?;
+        match Self::detect_format(&input)? {
+            Format::Fasta => Ok(Self(InnerParser::FastaFile(Box::new(FastaParser::new(
+                input,
+            )?)))),
+            Format::Fastq => Ok(Self(InnerParser::FastqFile(Box::new(FastqParser::new(
+                input,
+            )?)))),
+        }
     }
 
     /// Creates a parser reading from `reader`, with transparent decompression.
@@ -110,125 +171,125 @@ impl<const CONFIG: Config> crate::sealed::Sealed for FastxParser<'_, CONFIG> {}
 impl<'a, const CONFIG: Config> HelicaseParser for FastxParser<'a, CONFIG> {
     #[inline(always)]
     fn format(&self) -> Format {
-        self.0.format()
+        dispatch!(self, format)
     }
 
     #[inline(always)]
     fn clear_record(&mut self) {
-        self.0.clear_record();
+        dispatch_mut!(self, clear_record)
     }
 
     #[inline(always)]
     fn clear_chunk(&mut self) {
-        self.0.clear_chunk();
+        dispatch_mut!(self, clear_chunk)
     }
 
     #[inline(always)]
     fn get_header(&self) -> &[u8] {
         require!(COMPUTE_HEADER, "headers are ignored");
-        self.0.get_header()
+        dispatch!(self, get_header)
     }
 
     #[inline(always)]
     fn get_header_owned(&mut self) -> Vec<u8> {
         require!(COMPUTE_HEADER, "headers are ignored");
-        self.0.get_header_owned()
+        dispatch_mut!(self, get_header_owned)
     }
 
     #[inline(always)]
     fn get_quality(&self) -> Option<&[u8]> {
         require!(COMPUTE_QUALITY, "quality is ignored");
-        self.0.get_quality()
+        dispatch!(self, get_quality)
     }
 
     #[inline(always)]
     fn get_quality_owned(&mut self) -> Option<Vec<u8>> {
         require!(COMPUTE_QUALITY, "quality is ignored");
-        self.0.get_quality_owned()
+        dispatch_mut!(self, get_quality_owned)
     }
 
     #[inline(always)]
     fn get_dna_string(&self) -> &[u8] {
         require!(COMPUTE_DNA_STRING, "dna_string is not enabled");
-        self.0.get_dna_string()
+        dispatch!(self, get_dna_string)
     }
 
     #[inline(always)]
     fn get_dna_string_owned(&mut self) -> Vec<u8> {
         require!(COMPUTE_DNA_STRING, "dna_string is not enabled");
-        self.0.get_dna_string_owned()
+        dispatch_mut!(self, get_dna_string_owned)
     }
 
     #[inline(always)]
     fn get_dna_columnar(&self) -> &ColumnarDNA {
         require!(COMPUTE_DNA_COLUMNAR, "dna_columnar is not enabled");
-        self.0.get_dna_columnar()
+        dispatch!(self, get_dna_columnar)
     }
 
     #[inline(always)]
     fn get_dna_columnar_owned(&mut self) -> ColumnarDNA {
         require!(COMPUTE_DNA_COLUMNAR, "dna_columnar is not enabled");
-        self.0.get_dna_columnar_owned()
+        dispatch_mut!(self, get_dna_columnar_owned)
     }
 
     #[inline(always)]
     fn swap_dna_columnar(&mut self, other: &mut ColumnarDNA) {
         require!(COMPUTE_DNA_COLUMNAR, "dna_columnar is not enabled");
-        self.0.swap_dna_columnar(other)
+        dispatch_mut!(self, swap_dna_columnar, other)
     }
 
     #[inline(always)]
     fn get_dna_packed(&self) -> &PackedDNA {
         require!(COMPUTE_DNA_PACKED, "dna_packed is not enabled");
-        self.0.get_dna_packed()
+        dispatch!(self, get_dna_packed)
     }
 
     #[inline(always)]
     fn get_dna_packed_owned(&mut self) -> PackedDNA {
         require!(COMPUTE_DNA_PACKED, "dna_packed is not enabled");
-        self.0.get_dna_packed_owned()
+        dispatch_mut!(self, get_dna_packed_owned)
     }
 
     #[inline(always)]
     fn swap_dna_packed(&mut self, other: &mut PackedDNA) {
         require!(COMPUTE_DNA_PACKED, "dna_packed is not enabled");
-        self.0.swap_dna_packed(other)
+        dispatch_mut!(self, swap_dna_packed, other)
     }
 
     #[inline(always)]
     fn get_mask_non_actg(&self) -> &BitMask {
         require!(COMPUTE_MASK_NON_ACTG, "mask_non_actg is not enabled");
-        self.0.get_mask_non_actg()
+        dispatch!(self, get_mask_non_actg)
     }
 
     #[inline(always)]
     fn get_mask_non_actg_owned(&mut self) -> BitMask {
         require!(COMPUTE_MASK_NON_ACTG, "mask_non_actg is not enabled");
-        self.0.get_mask_non_actg_owned()
+        dispatch_mut!(self, get_mask_non_actg_owned)
     }
 
     #[inline(always)]
     fn swap_mask_non_actg(&mut self, other: &mut BitMask) {
         require!(COMPUTE_MASK_NON_ACTG, "mask_non_actg is not enabled");
-        self.0.swap_mask_non_actg(other)
+        dispatch_mut!(self, swap_mask_non_actg, other)
     }
 
     #[inline(always)]
     fn get_mask_n(&self) -> &BitMask {
         require!(COMPUTE_MASK_N, "mask_n is not enabled");
-        self.0.get_mask_n()
+        dispatch!(self, get_mask_n)
     }
 
     #[inline(always)]
     fn get_mask_n_owned(&mut self) -> BitMask {
         require!(COMPUTE_MASK_N, "mask_n is not enabled");
-        self.0.get_mask_n_owned()
+        dispatch_mut!(self, get_mask_n_owned)
     }
 
     #[inline(always)]
     fn swap_mask_n(&mut self, other: &mut BitMask) {
         require!(COMPUTE_MASK_N, "mask_n is not enabled");
-        self.0.swap_mask_n(other)
+        dispatch_mut!(self, swap_mask_n, other)
     }
 
     #[inline(always)]
@@ -236,13 +297,13 @@ impl<'a, const CONFIG: Config> HelicaseParser for FastxParser<'a, CONFIG> {
         const DNA: Config =
             COMPUTE_DNA_LEN | COMPUTE_DNA_STRING | COMPUTE_DNA_COLUMNAR | COMPUTE_DNA_PACKED;
         require!(DNA, "dna is ignored");
-        self.0.get_dna_len()
+        dispatch!(self, get_dna_len)
     }
 
     #[cfg(feature = "paraseq")]
     #[inline(always)]
     fn record_index(&self) -> u64 {
-        self.0.record_index()
+        dispatch!(self, record_index)
     }
 }
 
@@ -251,6 +312,6 @@ impl<'a, const CONFIG: Config> Iterator for FastxParser<'a, CONFIG> {
 
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
+        dispatch_mut!(self, next)
     }
 }

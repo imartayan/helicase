@@ -230,20 +230,18 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let block = generate_test_fastq(1000);
-        let bgzf_data = encode_bgzf(&[
-            &block[..],
-            &block,
-            &block,
-            &block,
-            &block,
-            &block,
-            &block,
-            &block,
-            b"",
-        ]);
+        let mut blocks = vec![&block[..]; 8];
+        let without_eof = encode_bgzf(&blocks);
+        blocks.push(b"");
         let path = std::env::temp_dir().join("test_helicase_bgzf_chunks.fastq.gz");
-        std::fs::write(&path, &bgzf_data).unwrap();
-        for (chunks, expected) in [(None, 2), (Some(3), 3), (Some(100), 9)] {
+        // Without the EOF marker, the input is still split into chunks
+        for (data, chunks, expected) in [
+            (encode_bgzf(&blocks), None, 2),
+            (encode_bgzf(&blocks), Some(3), 3),
+            (encode_bgzf(&blocks), Some(100), 9),
+            (without_eof, Some(3), 3),
+        ] {
+            std::fs::write(&path, &data).unwrap();
             let parser = ParallelFastxParser::<CONFIG>::from_file(&path)
                 .unwrap()
                 .threads(2);
@@ -283,13 +281,20 @@ mod tests {
             &generate_test_fastq(1000),
             b"",
         ];
-        let mut file = encode_bgzf(&chunks);
-        // A truncated first block must not make the first chunk skip to the next block
-        let bsize = u16::from_le_bytes([file[16], file[17]]) - 100;
-        file[16..18].copy_from_slice(&bsize.to_le_bytes());
-        let path = std::env::temp_dir().join("test_helicase_bgzf_corrupt_first_block.fastq.gz");
-        std::fs::write(&path, file).unwrap();
-        for mmap in [false, true] {
+        let file = encode_bgzf(&chunks);
+        // A truncated first block must not make the first chunk skip to the next block, a BSIZE
+        // shorter than the block trailer must not panic
+        let bsize = u16::from_le_bytes([file[16], file[17]]);
+        for (bsize, mmap) in [
+            (bsize - 100, false),
+            (bsize - 100, true),
+            (0, false),
+            (2, true),
+        ] {
+            let mut file = file.clone();
+            file[16..18].copy_from_slice(&bsize.to_le_bytes());
+            let path = std::env::temp_dir().join("test_helicase_bgzf_corrupt_first_block.fastq.gz");
+            std::fs::write(&path, file).unwrap();
             let parser = if mmap {
                 ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
             } else {
@@ -304,9 +309,9 @@ mod tests {
                     Ok(())
                 },
             );
-            assert!(res.is_err(), "mmap={mmap}");
+            assert!(res.is_err(), "bsize={bsize} mmap={mmap}");
+            let _ = std::fs::remove_file(path);
         }
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -358,21 +363,49 @@ mod tests {
             .with_seed(3)
             .generate_bytes();
         let mut blocks: Vec<&[u8]> = bytes.chunks(60_000).collect();
+        let without_eof = encode_bgzf(&blocks);
         blocks.push(b"");
         let path = std::env::temp_dir().join("test_helicase_bgzf_large.fa.gz");
-        std::fs::write(&path, encode_bgzf(&blocks)).unwrap();
-        for chunks in [3, 7, 64] {
-            for mmap in [false, true] {
-                let parser = if mmap {
-                    ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
-                } else {
-                    ParallelFastxParser::<CONFIG>::from_file(&path)
-                };
-                let count = count_records(parser.unwrap().threads(4).chunks(chunks));
-                assert_eq!(count, 4000, "chunks={chunks} mmap={mmap}");
+        // The EOF marker is optional
+        for data in [encode_bgzf(&blocks), without_eof] {
+            std::fs::write(&path, &data).unwrap();
+            for chunks in [3, 7, 64] {
+                let count = count_records(
+                    ParallelFastxParser::<CONFIG>::from_slice(&data)
+                        .threads(4)
+                        .chunks(chunks),
+                );
+                assert_eq!(count, 4000, "chunks={chunks} slice");
+                for mmap in [false, true] {
+                    let parser = if mmap {
+                        ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
+                    } else {
+                        ParallelFastxParser::<CONFIG>::from_file(&path)
+                    };
+                    let count = count_records(parser.unwrap().threads(4).chunks(chunks));
+                    assert_eq!(count, 4000, "chunks={chunks} mmap={mmap}");
+                }
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn test_parallel_bgzf_truncated_is_an_error() {
+        let mut data = encode_bgzf(&[&generate_test_fastq(1000), &generate_test_fastq(1000)]);
+        data.truncate(data.len() - 10);
+        let res = ParallelFastxParser::<CONFIG>::from_slice(&data)
+            .threads(4)
+            .for_each_with(
+                || (),
+                |_, parser| {
+                    for event in parser {
+                        event?;
+                    }
+                    Ok(())
+                },
+            );
+        assert!(res.is_err());
     }
 
     #[test]

@@ -278,7 +278,7 @@ where
             match format {
                 #[cfg(feature = "gz")]
                 CompressionFormat::Bgzf => {
-                    // Without the BGZF EOF marker, a single decoder reads all the members
+                    // If the input does not end with a BGZF block, a single decoder reads all the members
                     if let Some(len) = frames::bgzf_input_len(source)? {
                         return self.run_frames::<frames::BgzfDecoder, _>(
                             len,

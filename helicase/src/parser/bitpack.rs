@@ -132,10 +132,8 @@ impl DnaBitpackers {
                 .pack_blocks::<COMPUTE_DNA_PACKED>(data, 0, count);
         }
         if flag_is_set(CONFIG, COMPUTE_DNA_COLUMNAR) {
-            for k in 0..count {
-                let m = extract_dna_bitmask::<COMPUTE_DNA_COLUMNAR>(&data[64 * k..64 * (k + 1)]);
-                self.columnar.append_full(m.high_bit, m.low_bit);
-            }
+            self.columnar
+                .pack_blocks::<COMPUTE_DNA_COLUMNAR>(data, 0, count);
         }
         (
             self.pack_blocks_checked::<CONFIG>(data, count, q),
@@ -157,6 +155,14 @@ impl DnaBitpackers {
             )
         {
             return self.packed.pack_blocks::<CONFIG>(data, start, q);
+        }
+        if flag_is_set(CONFIG, COMPUTE_DNA_COLUMNAR)
+            && flag_is_not_set(
+                CONFIG,
+                COMPUTE_DNA_PACKED | COMPUTE_MASK_NON_ACTG | COMPUTE_MASK_N,
+            )
+        {
+            return self.columnar.pack_blocks::<CONFIG>(data, start, q);
         }
         for k in start..q {
             let m = extract_dna_bitmask::<CONFIG>(&data[64 * k..64 * (k + 1)]);

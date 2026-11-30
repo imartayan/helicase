@@ -60,12 +60,17 @@ impl ColumnarDNA {
         self.high_bits.capacity() * BP_PER_BLOCK
     }
 
+    #[inline(always)]
+    fn ensure_spare(&mut self, additional_words: usize) {
+        if self.high_bits.len() + additional_words > self.high_bits.capacity() {
+            grow_vecs(&mut self.high_bits, &mut self.low_bits, additional_words);
+        }
+    }
+
     /// Reserves room for at least `additional_bases` more bases.
     #[inline(always)]
     pub fn reserve(&mut self, additional_bases: usize) {
-        let additional_words = additional_bases / BP_PER_BLOCK + 2;
-        self.high_bits.reserve(additional_words);
-        self.low_bits.reserve(additional_words);
+        self.ensure_spare(additional_bases / BP_PER_BLOCK + 2);
     }
 
     /// Removes all bases, keeping the allocated memory.
@@ -99,13 +104,10 @@ impl ColumnarDNA {
     /// Appends 64 bases given by their high and low bits.
     #[inline(always)]
     pub fn append_full(&mut self, high: T, low: T) {
+        self.ensure_spare(1);
         let rem = self.len % BITS_PER_BLOCK;
         self.len += BITS_PER_BLOCK;
         let len = self.high_bits.len();
-        if len + 1 > self.high_bits.capacity() {
-            self.high_bits.reserve(64);
-            self.low_bits.reserve(64);
-        }
         unsafe {
             let h_ptr = self.high_bits.as_mut_ptr().add(len);
             let l_ptr = self.low_bits.as_mut_ptr().add(len);
@@ -124,6 +126,79 @@ impl ColumnarDNA {
         }
     }
 
+    // Packs blocks `start..q`, stops at the first one with a non-ACTG base with `SPLIT_NON_ACTG`.
+    // Returns the index of the first block not packed. Caller must have reserved space for `q - start` blocks.
+    #[inline(always)]
+    pub(crate) fn pack_blocks<const CONFIG: crate::config::Config>(
+        &mut self,
+        data: &[u8],
+        start: usize,
+        q: usize,
+    ) -> usize {
+        let max_blocks = q - start;
+        if max_blocks == 0 {
+            return q;
+        }
+        assert!(64 * q <= data.len());
+        debug_assert!(self.high_bits.len() + max_blocks <= self.high_bits.capacity());
+        debug_assert!(self.low_bits.len() + max_blocks <= self.low_bits.capacity());
+        let rem = self.len % BITS_PER_BLOCK;
+        let start_len = self.high_bits.len();
+        let mut done = 0;
+        unsafe {
+            let mut hp = self.high_bits.as_mut_ptr().add(start_len);
+            let mut lp = self.low_bits.as_mut_ptr().add(start_len);
+            if rem == 0 {
+                for k in start..q {
+                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(
+                        data.get_unchecked(64 * k..64 * (k + 1)),
+                    );
+                    if crate::config::advanced::flag_is_set(
+                        CONFIG,
+                        crate::config::advanced::SPLIT_NON_ACTG,
+                    ) && m.is_dna != !0
+                    {
+                        break;
+                    }
+                    hp.write(m.high_bit);
+                    lp.write(m.low_bit);
+                    hp = hp.add(1);
+                    lp = lp.add(1);
+                    done += 1;
+                }
+            } else {
+                let inv = BITS_PER_BLOCK - rem;
+                let mut cur_hi = self.cur_hi;
+                let mut cur_lo = self.cur_lo;
+                for k in start..q {
+                    let m = crate::simd::extract_dna_bitmask::<CONFIG>(
+                        data.get_unchecked(64 * k..64 * (k + 1)),
+                    );
+                    if crate::config::advanced::flag_is_set(
+                        CONFIG,
+                        crate::config::advanced::SPLIT_NON_ACTG,
+                    ) && m.is_dna != !0
+                    {
+                        break;
+                    }
+                    hp.write(cur_hi | (m.high_bit << rem));
+                    lp.write(cur_lo | (m.low_bit << rem));
+                    cur_hi = m.high_bit >> inv;
+                    cur_lo = m.low_bit >> inv;
+                    hp = hp.add(1);
+                    lp = lp.add(1);
+                    done += 1;
+                }
+                self.cur_hi = cur_hi;
+                self.cur_lo = cur_lo;
+            }
+            self.len += BITS_PER_BLOCK * done;
+            self.high_bits.set_len(start_len + done);
+            self.low_bits.set_len(start_len + done);
+        }
+        start + done
+    }
+
     /// Appends the `size` bases given by the low bits of `high` and `low`, other bits are ignored.
     /// `size` must be at most 64.
     #[inline(always)]
@@ -138,8 +213,20 @@ impl ColumnarDNA {
         let hi = high & mask;
         let lo = low & mask;
         if rem + size >= BITS_PER_BLOCK {
-            self.high_bits.push(self.cur_hi | (hi << rem));
-            self.low_bits.push(self.cur_lo | (lo << rem));
+            self.ensure_spare(1);
+            let len = self.high_bits.len();
+            unsafe {
+                self.high_bits
+                    .as_mut_ptr()
+                    .add(len)
+                    .write(self.cur_hi | (hi << rem));
+                self.low_bits
+                    .as_mut_ptr()
+                    .add(len)
+                    .write(self.cur_lo | (lo << rem));
+                self.high_bits.set_len(len + 1);
+                self.low_bits.set_len(len + 1);
+            }
             if rem > 0 {
                 self.cur_hi = hi >> (BITS_PER_BLOCK - rem);
                 self.cur_lo = lo >> (BITS_PER_BLOCK - rem);
@@ -219,6 +306,14 @@ impl fmt::Display for ColumnarDNA {
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_vecs(high_bits: &mut Vec<T>, low_bits: &mut Vec<T>, additional_words: usize) {
+    let additional = additional_words.max(64);
+    high_bits.reserve(additional);
+    low_bits.reserve(additional);
 }
 
 #[cfg(test)]

@@ -262,50 +262,10 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastqParser<'a, CONFIG, I> {
         {
             return None;
         }
-        let start = self.line_index.next_start;
-        self.record_start = start;
-        self.clear_record();
-        if flag_is_set(CONFIG, COMPUTE_HEADER) {
-            self.header_range = start + 1..header_end.saturating_sub(crlf_len);
-        }
-        self.dna_range = seq_start..seq_start + seq_len;
-        let data = self.lexer.input.buffer();
-        let packed = self
-            .bitpackers
-            .pack_contiguous::<CONFIG>(&data[seq_start - offset..], seq_len);
-        if packed < seq_len {
-            if flag_is_set(CONFIG, REJECT_NON_ACTG) {
-                self.line_index.consume::<4>(qual_end + 1);
-                #[cfg(feature = "paraseq")]
-                {
-                    self.record_index = self.record_counter;
-                    self.record_counter += 1;
-                }
-                return self.reject_first_non_actg(self.dna_range.clone());
-            }
-            return None;
-        }
-        self.line_index.consume::<4>(qual_end + 1);
-        #[cfg(feature = "paraseq")]
-        {
-            self.record_index = self.record_counter;
-            self.record_counter += 1;
-        }
-        if Self::MERGE_DNA_STRING {
-            self.cur_dna_string
-                .extend_from_slice(&data[seq_start - offset..seq_start - offset + seq_len]);
-        }
-        if flag_is_set(CONFIG, COMPUTE_DNA_LEN) {
-            self.dna_len = seq_len;
-        }
         if flag_is_set(CONFIG, COMPUTE_QUALITY) {
             self.quality_range = plus_end + 1..qual_end.saturating_sub(crlf_len);
         }
-        if flag_is_set(CONFIG, RETURN_DNA_CHUNK) {
-            Some(Ok(Event::DnaChunk(self.dna_range.clone())))
-        } else {
-            Some(Ok(Event::Record(start..qual_end + 1)))
-        }
+        self.emit_indexed::<4>(header_end, seq_len, qual_end + 1)
     }
 
     #[inline(always)]

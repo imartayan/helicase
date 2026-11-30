@@ -1,9 +1,9 @@
 use crate::config::{advanced::*, *};
 use crate::dna_format::{BitMask, ColumnarDNA, PackedDNA};
 use crate::lexer::Chunk;
-use crate::simd::extract_dna_bitmask;
 #[cfg(target_feature = "neon")]
-use crate::simd::{all_actg, all_actg_len};
+use crate::simd::all_actg_len;
+use crate::simd::extract_dna_bitmask;
 
 /// Unified container managing on-the-fly 2-bit bitpacking representations
 /// across FASTA and FASTQ parsers.
@@ -128,7 +128,8 @@ impl DnaBitpackers {
             (q, true)
         };
         if flag_is_set(CONFIG, COMPUTE_DNA_PACKED) {
-            self.packed.pack_blocks::<CONFIG>(data, count);
+            self.packed
+                .pack_blocks::<COMPUTE_DNA_PACKED>(data, 0, count);
         }
         if flag_is_set(CONFIG, COMPUTE_DNA_COLUMNAR) {
             for k in 0..count {
@@ -155,7 +156,7 @@ impl DnaBitpackers {
                 COMPUTE_DNA_COLUMNAR | COMPUTE_MASK_NON_ACTG | COMPUTE_MASK_N,
             )
         {
-            return self.packed.pack_blocks_checked::<CONFIG>(data, start, q);
+            return self.packed.pack_blocks::<CONFIG>(data, start, q);
         }
         for k in start..q {
             let m = extract_dna_bitmask::<CONFIG>(&data[64 * k..64 * (k + 1)]);
@@ -279,7 +280,7 @@ const fn actg_prefix_blocks(_data: &[u8], _q: usize, _rem_len: usize) -> (usize,
 fn actg_prefix_blocks(data: &[u8], q: usize, rem_len: usize) -> (usize, bool) {
     let mut n = 0;
     while n + 4 <= q {
-        if !all_actg(&data[64 * n..]) {
+        if !all_actg_len(&data[64 * n..], 256) {
             return (n, false);
         }
         n += 4;

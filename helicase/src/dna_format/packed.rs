@@ -166,49 +166,10 @@ impl PackedDNA {
         }
     }
 
+    // Packs blocks `start..q`, stops at the first one with a non-ACTG base with `SPLIT_NON_ACTG`.
+    // Returns the index of the first block not packed.
     #[inline(always)]
     pub(crate) fn pack_blocks<const CONFIG: crate::config::Config>(
-        &mut self,
-        data: &[u8],
-        q: usize,
-    ) {
-        self.ensure_spare(2 * q);
-        let rem = self.num_bits % BITS_PER_BLOCK;
-        self.num_bits += 128 * q;
-        let start_len = self.num_words();
-        unsafe {
-            let mut p = self.word_ptr(start_len);
-            if rem == 0 {
-                for k in 0..q {
-                    let m = crate::simd::extract_dna_bitmask::<
-                        { crate::config::advanced::COMPUTE_DNA_PACKED },
-                    >(&data[64 * k..64 * (k + 1)]);
-                    p.write_unaligned(m.two_bits as u64);
-                    p.add(1).write_unaligned((m.two_bits >> 64) as u64);
-                    p = p.add(2);
-                }
-            } else {
-                let inv = BITS_PER_BLOCK - rem;
-                let mut cur = self.cur;
-                for k in 0..q {
-                    let m = crate::simd::extract_dna_bitmask::<
-                        { crate::config::advanced::COMPUTE_DNA_PACKED },
-                    >(&data[64 * k..64 * (k + 1)]);
-                    let lo = m.two_bits as u64;
-                    let hi = (m.two_bits >> 64) as u64;
-                    p.write_unaligned(cur | (lo << rem));
-                    p.add(1).write_unaligned((lo >> inv) | (hi << rem));
-                    cur = hi >> inv;
-                    p = p.add(2);
-                }
-                self.cur = cur;
-            }
-            self.set_num_words(start_len + 2 * q);
-        }
-    }
-
-    #[inline(always)]
-    pub(crate) fn pack_blocks_checked<const CONFIG: crate::config::Config>(
         &mut self,
         data: &[u8],
         start: usize,
@@ -278,34 +239,6 @@ impl PackedDNA {
         }
         let lo = packed as u64;
         let hi = (packed >> 64) as u64;
-        if self.num_bits.is_multiple_of(BITS_PER_BLOCK) {
-            if num_bits < 64 {
-                self.cur = lo & ((1u64 << num_bits) - 1);
-                self.num_bits += num_bits;
-            } else {
-                self.ensure_spare(2);
-                let len = self.num_words();
-                let rem_bits = num_bits - 64;
-                unsafe {
-                    let ptr = self.word_ptr(len);
-                    ptr.write_unaligned(lo);
-                    if rem_bits == 64 {
-                        ptr.add(1).write_unaligned(hi);
-                        self.set_num_words(len + 2);
-                        self.cur = 0;
-                    } else {
-                        self.set_num_words(len + 1);
-                        self.cur = if rem_bits == 0 {
-                            0
-                        } else {
-                            hi & ((1u64 << rem_bits) - 1)
-                        };
-                    }
-                }
-                self.num_bits += num_bits;
-            }
-            return;
-        }
         if num_bits <= 64 {
             self.append_u64(lo, num_bits);
         } else {

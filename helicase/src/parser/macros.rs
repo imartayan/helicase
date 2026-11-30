@@ -294,6 +294,50 @@ macro_rules! shared_block_helpers {
             self.reject_base(seq[offset], range.start + offset)
         }
 
+        // Emits the record of the line index ending at `record_end`, or returns `None` to leave
+        // it to the block parser (non-ACTG base without `REJECT_NON_ACTG`).
+        #[inline(always)]
+        fn emit_indexed<const LINES: usize>(
+            &mut self,
+            header_end: usize,
+            seq_len: usize,
+            record_end: usize,
+        ) -> Option<Result<Event>> {
+            let start = self.line_index.next_start;
+            let seq_start = header_end + 1;
+            self.record_start = start;
+            self.clear_record();
+            if flag_is_set(CONFIG, COMPUTE_HEADER) {
+                self.header_range = start + 1..header_end.saturating_sub(self.crlf_len);
+            }
+            self.dna_range = seq_start..seq_start + seq_len;
+            let seq = &self.lexer.input.buffer()[seq_start - self.lexer.input.buffer_offset()..];
+            let packed = self.bitpackers.pack_contiguous::<CONFIG>(seq, seq_len);
+            if packed < seq_len && flag_is_not_set(CONFIG, REJECT_NON_ACTG) {
+                return None;
+            }
+            self.line_index.consume::<LINES>(record_end);
+            #[cfg(feature = "paraseq")]
+            {
+                self.record_index = self.record_counter;
+                self.record_counter += 1;
+            }
+            if packed < seq_len {
+                return self.reject_first_non_actg(self.dna_range.clone());
+            }
+            if Self::MERGE_DNA_STRING {
+                self.cur_dna_string.extend_from_slice(&seq[..seq_len]);
+            }
+            if flag_is_set(CONFIG, COMPUTE_DNA_LEN) {
+                self.dna_len = seq_len;
+            }
+            if flag_is_set(CONFIG, RETURN_DNA_CHUNK) {
+                Some(Ok(Event::DnaChunk(self.dna_range.clone())))
+            } else {
+                Some(Ok(Event::Record(start..record_end)))
+            }
+        }
+
         #[cold]
         fn leave_indexed(&mut self) {
             let start = self.line_index.deactivate();

@@ -106,22 +106,6 @@ pub fn bitpack_dna<const CONFIG: Config>(v: uint8x16x4_t) -> Bitmask {
 }
 
 #[inline(always)]
-pub fn all_actg(buf: &[u8]) -> bool {
-    unsafe {
-        let ptr = buf[..256].as_ptr();
-        let is_actg = |i: usize| actg_mask(vld1q_u8(ptr.add(16 * i)));
-        let mut acc = [is_actg(0), is_actg(1), is_actg(2), is_actg(3)];
-        for i in (4..16).step_by(4) {
-            for (j, a) in acc.iter_mut().enumerate() {
-                *a = vandq_u8(*a, is_actg(i + j));
-            }
-        }
-        let all = vandq_u8(vandq_u8(acc[0], acc[1]), vandq_u8(acc[2], acc[3]));
-        vminvq_u8(all) == 0xFF
-    }
-}
-
-#[inline(always)]
 pub fn all_actg_len(buf: &[u8], len: usize) -> bool {
     debug_assert!(len >= 16 && len <= buf.len());
     unsafe {

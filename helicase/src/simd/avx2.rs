@@ -114,6 +114,53 @@ pub fn bitpack_dna<const CONFIG: Config>((v1, v2): Vectors) -> Bitmask {
     }
 }
 
+/// Validates and optionally copies 4 consecutive wrapped FASTA lines (`line_width` in `49..=80`)
+/// in a single load pass without per-line `vpmovmskb`.
+#[inline(always)]
+pub unsafe fn copy_lines_4<const COPY: bool, const WIDE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    line_width: usize,
+    line_stride: usize,
+) -> bool {
+    unsafe {
+        let crlf = line_stride != line_width + 1;
+        let nl_off = line_stride - 1;
+        for i in 0..4 {
+            let p = src.add(i * line_stride);
+            if *p == b'>' || *p.add(nl_off) != b'\n' || (crlf && *p.add(line_width) != b'\r') {
+                return false;
+            }
+        }
+        let mut or = _mm256_setzero_si256();
+        let tail = line_width - 32;
+        for i in 0..4 {
+            let p = src.add(i * line_stride);
+            let q0 = _mm256_loadu_si256(p as *const __m256i);
+            let q1 = _mm256_loadu_si256(p.add(if WIDE { 32 } else { tail }) as *const __m256i);
+            let q2 = if WIDE {
+                _mm256_loadu_si256(p.add(tail) as *const __m256i)
+            } else {
+                q0
+            };
+            if COPY {
+                let d = dst.add(i * line_width);
+                _mm256_storeu_si256(d as *mut __m256i, q0);
+                _mm256_storeu_si256(d.add(if WIDE { 32 } else { tail }) as *mut __m256i, q1);
+                if WIDE {
+                    _mm256_storeu_si256(d.add(tail) as *mut __m256i, q2);
+                }
+            }
+            or = _mm256_or_si256(or, _mm256_cmpeq_epi8(q0, LINE_FEED));
+            or = _mm256_or_si256(or, _mm256_cmpeq_epi8(q1, LINE_FEED));
+            if WIDE {
+                or = _mm256_or_si256(or, _mm256_cmpeq_epi8(q2, LINE_FEED));
+            }
+        }
+        _mm256_testz_si256(or, or) != 0
+    }
+}
+
 #[inline(always)]
 fn movemask_64(v1: __m256i, v2: __m256i) -> u64 {
     unsafe {

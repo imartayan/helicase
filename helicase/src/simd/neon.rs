@@ -156,6 +156,64 @@ pub fn all_actg_len(buf: &[u8], len: usize) -> bool {
     }
 }
 
+/// Validates and optionally copies 4 consecutive wrapped FASTA lines (`line_width` in `49..=80`)
+/// in a single load pass without `movemask_64_contiguous`.
+/// Returns `true` if all 4 lines have no embedded `\n`, start with `!= b'>'`, and end with `\n`
+/// (and `\r\n` when `line_stride != line_width + 1`).
+///
+/// # Safety
+/// `src` must have at least `4 * line_stride` readable bytes, and when `COPY` is true,
+/// `dst` must have at least `4 * line_width` writable bytes.
+#[inline(always)]
+pub unsafe fn copy_lines_4<const COPY: bool, const WIDE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    line_width: usize,
+    line_stride: usize,
+) -> bool {
+    // WIDE == false: 49 <= line_width <= 64 (4 overlapping 16B vectors).
+    // WIDE == true:  65 <= line_width <= 80 (5 overlapping 16B vectors).
+    unsafe {
+        let crlf = line_stride != line_width + 1;
+        let nl_off = line_stride - 1;
+        for i in 0..4 {
+            let p = src.add(i * line_stride);
+            if *p == b'>' || *p.add(nl_off) != b'\n' || (crlf && *p.add(line_width) != b'\r') {
+                return false;
+            }
+        }
+        let mut or0 = vdupq_n_u8(0);
+        let mut or1 = vdupq_n_u8(0);
+        let tail = line_width - 16;
+        for i in 0..4 {
+            let p = src.add(i * line_stride);
+            let q0 = vld1q_u8(p);
+            let q1 = vld1q_u8(p.add(16));
+            let q2 = vld1q_u8(p.add(32));
+            let q3 = vld1q_u8(p.add(if WIDE { 48 } else { tail }));
+            let q4 = if WIDE { vld1q_u8(p.add(tail)) } else { q0 };
+            if COPY {
+                let d = dst.add(i * line_width);
+                vst1q_u8(d, q0);
+                vst1q_u8(d.add(16), q1);
+                vst1q_u8(d.add(32), q2);
+                vst1q_u8(d.add(if WIDE { 48 } else { tail }), q3);
+                if WIDE {
+                    vst1q_u8(d.add(tail), q4);
+                }
+            }
+            let m0 = vorrq_u8(vceqq_u8(q0, LINE_FEED), vceqq_u8(q1, LINE_FEED));
+            let m1 = vorrq_u8(vceqq_u8(q2, LINE_FEED), vceqq_u8(q3, LINE_FEED));
+            or0 = vorrq_u8(or0, m0);
+            or1 = vorrq_u8(or1, m1);
+            if WIDE {
+                or0 = vorrq_u8(or0, vceqq_u8(q4, LINE_FEED));
+            }
+        }
+        vmaxvq_u8(vorrq_u8(or0, or1)) == 0
+    }
+}
+
 #[inline(always)]
 unsafe fn actg_mask(v: uint8x16_t) -> uint8x16_t {
     unsafe {

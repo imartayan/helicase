@@ -80,7 +80,9 @@ fn check_config<const CONFIG: Config>(unwrapped: &'static [u8], wrapped: &'stati
 
 #[test]
 fn test_wrapped_matches_unwrapped() {
-    for width in [20, 59, 60, 61, 62, 63, 64, 65, 80, 126, 127, 128, 150] {
+    for width in [
+        20, 48, 49, 59, 60, 61, 62, 63, 64, 65, 80, 81, 126, 127, 128, 150,
+    ] {
         for crlf in [false, true] {
             let generator = FastxGen::fasta(60, 3000)
                 .with_std_dev(0.5)

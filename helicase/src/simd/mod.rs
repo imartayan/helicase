@@ -73,6 +73,12 @@ mod tests;
 
 #[cfg(target_feature = "neon")]
 pub use backend::all_actg_len;
+#[cfg(any(
+    target_feature = "neon",
+    target_feature = "avx2",
+    all(target_feature = "avx512f", target_feature = "avx512bw")
+))]
+pub use backend::copy_lines_4;
 
 #[inline(always)]
 pub fn extract_bitmask<const CONFIG: Config, const MODE: u8>(buf: &[u8]) -> Bitmask {

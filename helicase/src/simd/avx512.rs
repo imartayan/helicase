@@ -82,6 +82,54 @@ pub fn bitpack_dna<const CONFIG: Config>(v: __m512i) -> Bitmask {
     }
 }
 
+/// Validates and optionally copies 4 consecutive wrapped FASTA lines (`line_width` in `49..=80`)
+/// in a single load pass.
+#[inline(always)]
+pub unsafe fn copy_lines_4<const COPY: bool, const WIDE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    line_width: usize,
+    line_stride: usize,
+) -> bool {
+    unsafe {
+        let crlf = line_stride != line_width + 1;
+        let nl_off = line_stride - 1;
+        for i in 0..4 {
+            let p = src.add(i * line_stride);
+            if *p == b'>' || *p.add(nl_off) != b'\n' || (crlf && *p.add(line_width) != b'\r') {
+                return false;
+            }
+        }
+        let mut nl_mask = 0u64;
+        if WIDE {
+            let tail = line_width - 64;
+            for i in 0..4 {
+                let p = src.add(i * line_stride);
+                let q0 = _mm512_loadu_si512(p as *const __m512i);
+                let q1 = _mm512_loadu_si512(p.add(tail) as *const __m512i);
+                if COPY {
+                    let d = dst.add(i * line_width);
+                    _mm512_storeu_si512(d as *mut __m512i, q0);
+                    _mm512_storeu_si512(d.add(tail) as *mut __m512i, q1);
+                }
+                nl_mask |=
+                    _mm512_cmpeq_epi8_mask(q0, LINE_FEED) | _mm512_cmpeq_epi8_mask(q1, LINE_FEED);
+            }
+        } else {
+            let k = u64::MAX >> (64 - line_width);
+            for i in 0..4 {
+                let p = src.add(i * line_stride);
+                let q0 = _mm512_maskz_loadu_epi8(k, p as *const i8);
+                if COPY {
+                    _mm512_mask_storeu_epi8(dst.add(i * line_width) as *mut i8, k, q0);
+                }
+                nl_mask |= _mm512_cmpeq_epi8_mask(q0, LINE_FEED);
+            }
+        }
+        nl_mask == 0
+    }
+}
+
 #[inline(always)]
 pub fn u8_mask(v: __m512i, vc: __m512i) -> u64 {
     unsafe { _mm512_cmpeq_epi8_mask(v, vc) }

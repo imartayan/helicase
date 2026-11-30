@@ -757,6 +757,31 @@ fn copy_full_lines<const BLOCKS: usize, const COPY: bool>(
         max_lines
     };
     let mut lines = 0;
+    #[cfg(any(
+        target_feature = "neon",
+        target_feature = "avx2",
+        all(target_feature = "avx512f", target_feature = "avx512bw")
+    ))]
+    if line_stride - line_width <= 2
+        && ((BLOCKS == 1 && (49..=64).contains(&line_width))
+            || (BLOCKS == 2 && (65..=80).contains(&line_width)))
+    {
+        while lines + 4 <= max_lines
+            && pos + 4 * line_stride <= data.len()
+            && unsafe {
+                let src = data.as_ptr().add(pos);
+                let dst = out.as_mut_ptr().add(start_len + lines * line_width);
+                if BLOCKS == 2 {
+                    crate::simd::copy_lines_4::<COPY, true>(src, dst, line_width, line_stride)
+                } else {
+                    crate::simd::copy_lines_4::<COPY, false>(src, dst, line_width, line_stride)
+                }
+            }
+        {
+            pos += 4 * line_stride;
+            lines += 4;
+        }
+    }
     while lines < max_lines
         && pos + margin <= data.len()
         && data[pos] != b'>'

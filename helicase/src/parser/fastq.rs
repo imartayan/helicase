@@ -72,7 +72,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastqParser<'a, CONFIG, I> {
 
     const INDEXED: bool = flag_is_not_set(CONFIG, MERGE_RECORDS)
         && (flag_is_set(CONFIG, RETURN_RECORD) != flag_is_set(CONFIG, RETURN_DNA_CHUNK))
-        && flag_is_not_set(CONFIG, RETURN_DNA_CHUNK & COMPUTE_QUALITY);
+        && !(flag_is_set(CONFIG, RETURN_DNA_CHUNK) && flag_is_set(CONFIG, COMPUTE_QUALITY));
 
     fn from_lexer(mut lexer: Lexer<'a, CONFIG, I>) -> Self {
         let first_block = lexer.next_block::<SCAN_MODE_DNA>().transpose();

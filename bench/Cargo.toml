@@ -29,7 +29,7 @@ rayon = { version = "1.12", optional = true }
 sysinfo = "0.40"
 sirocco = "0.4"
 zstd = "0.14"
-zefiro = "1.0"
+zefiro = "1.1"
 
 [dev-dependencies]
 rayon = "1.12"

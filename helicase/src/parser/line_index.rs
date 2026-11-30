@@ -50,7 +50,9 @@ impl LineIndex {
         if self.len - self.head < N && !self.refill::<N>(data, offset) {
             return None;
         }
-        self.line_feeds[self.head..self.head + N].try_into().ok()
+        debug_assert!(self.head + N <= self.len && self.len <= self.line_feeds.len());
+        // Safety: `self.head + N <= self.len <= self.line_feeds.len()` from the check above.
+        Some(unsafe { *(self.line_feeds.as_ptr().add(self.head) as *const [usize; N]) })
     }
 
     #[inline(always)]
@@ -60,18 +62,29 @@ impl LineIndex {
         self.consumed = true;
     }
 
+    #[inline(never)]
     fn refill<const N: usize>(&mut self, data: &[u8], offset: usize) -> bool {
-        self.line_feeds.copy_within(self.head..self.len, 0);
         let mut len = self.len - self.head;
+        let out = self.line_feeds.as_mut_ptr();
+        // `len < N` (at most 3 entries): copy inline instead of calling `memmove`.
+        for i in 0..len {
+            unsafe { *out.add(i) = *out.add(self.head + i) };
+        }
         self.head = 0;
-        let buffer_end = offset + scan_end(data);
+        let scan_limit = scan_end(data);
+        let buffer_end = offset + scan_limit;
         let end = buffer_end.min(self.next_start + MAX_SCAN);
         let mut pos = self.scan_pos;
+        debug_assert!(self.line_feeds.len() >= 64 * WINDOW_BLOCKS + N - 1);
         while len < N && pos < end {
             let stop = (pos + 64 * WINDOW_BLOCKS).min(end);
             while pos < stop {
-                let line_feeds = scan_block(data, pos - offset);
-                len = push_line_feeds(&mut self.line_feeds, len, pos, line_feeds);
+                let rel = pos - offset;
+                debug_assert!(rel + 64 <= data.len());
+                let block = unsafe { data.get_unchecked(rel..rel + 64) };
+                let line_feeds =
+                    extract_bitmask::<LINE_FEEDS_ONLY, SCAN_MODE_HEADER>(block).line_feeds;
+                len = unsafe { push_line_feeds(out, len, pos, line_feeds) };
                 pos += 64;
             }
         }
@@ -117,8 +130,16 @@ impl LineIndex {
         self.line_feeds.resize(64 * WINDOW_BLOCKS + 64 + 3, 0);
         let line_feeds = scan_block(data, block_start - offset) & (!0 << (next_start % 64));
         self.head = 0;
-        self.len = push_line_feeds(&mut self.line_feeds, 0, block_start, line_feeds);
+        self.len =
+            unsafe { push_line_feeds(self.line_feeds.as_mut_ptr(), 0, block_start, line_feeds) };
         self.scan_pos = block_start + 64;
+    }
+
+    // Keeps `short_records` intact across a single-record fallback (e.g. a non-ACTG base
+    // in an otherwise normal short record) so the index resumes on the next record.
+    #[inline(always)]
+    pub const fn keep_streak(&mut self) {
+        self.at_buffer_end = true;
     }
 
     // Returns where the block parser resumes. After a record crossing the end of the buffer,
@@ -150,14 +171,14 @@ pub(super) fn scan_block(data: &[u8], pos: usize) -> u64 {
 }
 
 #[inline(always)]
-const fn push_line_feeds(
-    out: &mut [usize],
+unsafe fn push_line_feeds(
+    out: *mut usize,
     mut len: usize,
     pos: usize,
     mut line_feeds: u64,
 ) -> usize {
     while line_feeds != 0 {
-        out[len] = pos + line_feeds.trailing_zeros() as usize;
+        unsafe { *out.add(len) = pos + line_feeds.trailing_zeros() as usize };
         line_feeds &= line_feeds - 1;
         len += 1;
     }

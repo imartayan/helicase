@@ -273,6 +273,17 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastqParser<'a, CONFIG, I> {
         if flag_is_set(CONFIG, REJECT_NON_ACTG) && self.finished {
             return self.return_error_or_none();
         }
+        if Self::INDEXED && self.line_index.active {
+            if let Some(event) = self.next_indexed() {
+                return Some(event);
+            }
+            self.leave_indexed();
+        }
+        self.next_block_event()
+    }
+
+    #[inline(never)]
+    fn next_block_event(&mut self) -> Option<Result<Event>> {
         loop {
             if Self::INDEXED && self.line_index.active {
                 if let Some(event) = self.next_indexed() {

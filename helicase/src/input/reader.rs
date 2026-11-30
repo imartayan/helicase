@@ -479,7 +479,8 @@ impl<'a, R: Read + 'a> InputBuffer<'a> for ReaderInput<'a, R> {
 
     #[inline(always)]
     fn buffer(&self) -> &[u8] {
-        &self.data[self.start..self.start + self.len]
+        debug_assert!(self.start + self.len <= self.data.len());
+        unsafe { self.data.get_unchecked(self.start..self.start + self.len) }
     }
 
     #[inline(always)]

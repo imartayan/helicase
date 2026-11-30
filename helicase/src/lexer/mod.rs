@@ -162,7 +162,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> Lexer<'a, CONFIG, I> {
         })
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn skip_long_dna(
         &mut self,
         bitpackers: &mut DnaBitpackers,
@@ -224,7 +224,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> Lexer<'a, CONFIG, I> {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn skip_quality_line(
         &mut self,
         target_pos: usize,

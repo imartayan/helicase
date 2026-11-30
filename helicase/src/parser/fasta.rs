@@ -403,7 +403,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
         None
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn try_wrapped_stride(
         &mut self,
         next_line_start: usize,
@@ -565,6 +565,11 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
             }
             self.leave_indexed();
         }
+        self.next_block_event()
+    }
+
+    #[inline(never)]
+    fn next_block_event(&mut self) -> Option<Result<Event>> {
         'parser_loop: loop {
             match self.state {
                 State::EmitRecord => {

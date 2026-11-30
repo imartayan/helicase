@@ -215,31 +215,26 @@ impl DnaBitpackers {
         curr_pos += 64 * q;
 
         if r > 0 {
-            let rem_data = &data[curr_pos..curr_pos + r];
+            let mut tmp = [b'A'; 64];
+            let block = if curr_pos + 64 <= data.len() {
+                &data[curr_pos..curr_pos + 64]
+            } else {
+                tmp[..r].copy_from_slice(&data[curr_pos..curr_pos + r]);
+                &tmp
+            };
             let m = if rem_valid {
                 const PURE_PACKED: Config = COMPUTE_DNA_PACKED;
                 const PURE_COL: Config = COMPUTE_DNA_COLUMNAR;
                 const PURE_BOTH: Config = COMPUTE_DNA_PACKED | COMPUTE_DNA_COLUMNAR;
-                let extract = if need_packed && need_columnar {
-                    extract_dna_bitmask::<PURE_BOTH>
+                if need_packed && need_columnar {
+                    extract_dna_bitmask::<PURE_BOTH>(block)
                 } else if need_packed {
-                    extract_dna_bitmask::<PURE_PACKED>
+                    extract_dna_bitmask::<PURE_PACKED>(block)
                 } else {
-                    extract_dna_bitmask::<PURE_COL>
-                };
-                if curr_pos + 64 <= data.len() {
-                    extract(&data[curr_pos..curr_pos + 64])
-                } else {
-                    let mut tmp = [b'A'; 64];
-                    tmp[..r].copy_from_slice(rem_data);
-                    extract(&tmp)
+                    extract_dna_bitmask::<PURE_COL>(block)
                 }
-            } else if curr_pos + 64 <= data.len() {
-                extract_dna_bitmask::<CONFIG>(&data[curr_pos..curr_pos + 64])
             } else {
-                let mut tmp = [b'A'; 64];
-                tmp[..r].copy_from_slice(rem_data);
-                extract_dna_bitmask::<CONFIG>(&tmp)
+                extract_dna_bitmask::<CONFIG>(block)
             };
 
             let r_mask = (1u64 << r) - 1;

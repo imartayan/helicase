@@ -250,7 +250,7 @@ impl DnaBitpackers {
             }
 
             if need_packed {
-                self.packed.append(m.two_bits, r);
+                self.packed.append_tail(m.two_bits, r);
             }
             if need_columnar {
                 self.columnar

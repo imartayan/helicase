@@ -227,6 +227,41 @@ impl PackedDNA {
         start + done
     }
 
+    // Appends `1..64` trailing bases when capacity was already reserved by `pack_contiguous`.
+    #[inline(always)]
+    pub(crate) fn append_tail(&mut self, packed: u128, num_bases: usize) {
+        debug_assert!(num_bases > 0 && num_bases < 2 * BP_PER_BLOCK);
+        if self.num_bits.is_multiple_of(BITS_PER_BLOCK) {
+            let num_bits = BITS_PER_BP * num_bases;
+            let lo = packed as u64;
+            if num_bits < BITS_PER_BLOCK {
+                self.cur = lo & ((1u64 << num_bits) - 1);
+            } else {
+                debug_assert!(self.bits.len() + (1 + MARGIN) * WORD_BYTES <= self.bits.capacity());
+                let len = self.num_words();
+                unsafe {
+                    self.word_ptr(len).write_unaligned(lo);
+                    self.set_num_words(len + 1);
+                }
+                let hi_bits = num_bits - BITS_PER_BLOCK;
+                self.cur = if hi_bits == 0 {
+                    0
+                } else {
+                    ((packed >> 64) as u64) & ((1u64 << hi_bits) - 1)
+                };
+            }
+            self.num_bits += num_bits;
+        } else {
+            self.append_unaligned(packed, num_bases);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn append_unaligned(&mut self, packed: u128, num_bases: usize) {
+        self.append(packed, num_bases);
+    }
+
     /// Appends the `num_bases` bases packed in the low bits of `packed`, other bits are ignored.
     /// `num_bases` must be at most 64.
     #[inline(always)]

@@ -92,7 +92,7 @@ pub fn bitpack_dna<const CONFIG: Config>(v: uint8x16x4_t) -> Bitmask {
             {
                 let all_and = vandq_u8(vandq_u8(eq.0, eq.1), vandq_u8(eq.2, eq.3));
                 if vminvq_u8(all_and) != 0xFF {
-                    mask.is_dna = movemask_64_cold(eq);
+                    mask.is_dna = movemask_64_cold(eq.0, eq.1, eq.2, eq.3);
                 }
             } else {
                 let mask_actg = movemask_64(eq);
@@ -201,10 +201,11 @@ fn movemask_64(v: uint8x16x4_t) -> u64 {
 }
 
 // Prevents LLVM from speculating `movemask_64` outside the `vminvq_u8 != 0xFF` branch.
+// Takes 4 separate vectors so they stay in v0-v3 instead of spilling a 64B struct on the hot path.
 #[cold]
 #[inline(never)]
-fn movemask_64_cold(v: uint8x16x4_t) -> u64 {
-    movemask_64(v)
+fn movemask_64_cold(v0: uint8x16_t, v1: uint8x16_t, v2: uint8x16_t, v3: uint8x16_t) -> u64 {
+    movemask_64(uint8x16x4_t(v0, v1, v2, v3))
 }
 
 /// Movemask for 4 contiguous 16-byte vector lanes (from `vld1q_u8` / `ldp`).

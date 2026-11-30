@@ -370,7 +370,7 @@ where
             |state, ticket, start, end| {
                 with_thread_file(path, |file| {
                     file.seek(SeekFrom::Start(start))?;
-                    let parser = FastxParser::from_reader(file.take(end - start))?;
+                    let parser = FastxParser::from_raw_reader(file.take(end - start))?;
                     (self.process)(state, ticket, parser)
                 })
             },

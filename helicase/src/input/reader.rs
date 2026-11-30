@@ -147,6 +147,7 @@ impl<R: BufRead> Read for SiroccoMultiGzReader<R> {
 }
 
 enum ReaderDecoder<R: Read> {
+    Raw(R),
     #[cfg(feature = "gz")]
     Sirocco(Box<SiroccoMultiGzReader<BufReader<R>>>),
     #[cfg(feature = "zstd")]
@@ -158,6 +159,7 @@ impl<R: Read> Read for ReaderDecoder<R> {
     #[inline(always)]
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
+            Self::Raw(r) => r.read(buf),
             #[cfg(feature = "gz")]
             Self::Sirocco(r) => r.read(buf),
             #[cfg(feature = "zstd")]
@@ -303,6 +305,12 @@ impl<'a, R: Read + 'a> ReaderInput<'a, R> {
     pub(crate) fn new(reader: R) -> io::Result<Self> {
         let (decoder, compression) = Self::decoder(reader, 1)?;
         Self::with_source(Source::Direct(decoder), compression)
+    }
+
+    /// Creates an input reading known-uncompressed bytes directly from `reader`,
+    /// skipping `BufReader` and compression detection.
+    pub(crate) fn new_raw(reader: R) -> io::Result<Self> {
+        Self::with_source(Source::Direct(ReaderDecoder::Raw(reader)), None)
     }
 
     // `zstd_threads` is the number of threads zefiro may use to decompress a frame.

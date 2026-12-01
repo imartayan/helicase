@@ -9,6 +9,8 @@ use crate::parser::*;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::fs::File;
+#[cfg(feature = "rapidgzip")]
+use std::io::{self, Write};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "paraseq")]
@@ -207,17 +209,18 @@ where
         )
     }
 
-    fn run_stream(
+    fn run_produced(
         &self,
-        reader: impl Read + Send,
         threads: usize,
         max_chunk_len: usize,
+        produce: impl FnOnce(usize, Receiver<Vec<u8>>, SyncSender<(usize, Vec<u8>)>) -> Result<()>
+        + Send,
     ) -> Result<Vec<State>> {
         let chunk_len = STREAM_CHUNK_LEN.min(max_chunk_len);
         let (chunk_sender, chunks) = sync_channel(threads);
         let (free_sender, free) = channel();
         let chunks = Mutex::new(chunks);
-        // Dropped when the workers are done, which stops the reader thread
+        // Dropped when the workers are done, which stops the producer thread
         let work = move |state: &mut T, _| {
             let (ticket, mut chunk): (usize, Vec<u8>) = chunks.lock().unwrap().recv().ok()?;
             let res =
@@ -231,10 +234,33 @@ where
             Some(res)
         };
         std::thread::scope(|scope| {
-            let sent = scope.spawn(move || send_chunks(reader, chunk_len, free, chunk_sender));
+            let sent = scope.spawn(move || produce(chunk_len, free, chunk_sender));
             let res = self.run_workers(threads, work);
             sent.join().unwrap()?;
             res
+        })
+    }
+
+    fn run_stream(
+        &self,
+        reader: impl Read + Send,
+        threads: usize,
+        max_chunk_len: usize,
+    ) -> Result<Vec<State>> {
+        self.run_produced(threads, max_chunk_len, move |chunk_len, free, chunks| {
+            send_chunks(reader, chunk_len, free, chunks)
+        })
+    }
+
+    #[cfg(feature = "rapidgzip")]
+    fn run_gzip(
+        &self,
+        source: &(impl rapidgzip_core::ReadAt + ?Sized),
+        threads: usize,
+        max_chunk_len: usize,
+    ) -> Result<Vec<State>> {
+        self.run_produced(threads, max_chunk_len, move |chunk_len, free, chunks| {
+            send_gzip(source, threads, chunk_len, free, chunks)
         })
     }
 
@@ -302,9 +328,11 @@ where
         if threads > 1 {
             match format {
                 #[cfg(feature = "gz")]
-                CompressionFormat::Bgzf => {
-                    // If the input does not end with a BGZF block, a single decoder reads all the members
-                    if let Some(len) = frames::bgzf_input_len(source)? {
+                CompressionFormat::Gzip | CompressionFormat::Bgzf => {
+                    // If the input does not end with a BGZF block, decode it as general gzip
+                    if format == CompressionFormat::Bgzf
+                        && let Some(len) = frames::bgzf_input_len(source)?
+                    {
                         return self.run_frames::<frames::BgzfDecoder, _>(
                             len,
                             || frames::BgzfBlocks::new(source),
@@ -312,6 +340,18 @@ where
                             custom_chunks,
                             max_chunk_len,
                         );
+                    }
+                    #[cfg(feature = "rapidgzip")]
+                    match source {
+                        FramesSource::Slice(slice) => {
+                            return self.run_gzip(slice, threads, max_chunk_len);
+                        }
+                        FramesSource::File(path) => {
+                            let file = File::open(path)?;
+                            if file.metadata()?.file_type().is_file() {
+                                return self.run_gzip(&file, threads, max_chunk_len);
+                            }
+                        }
                     }
                 }
                 #[cfg(feature = "zstd")]
@@ -444,6 +484,112 @@ fn send_chunks(
             return Ok(());
         }
         ticket += 1;
+    }
+}
+
+/// Receives pushed bytes (e.g. from `rapidgzip-core`) and sends record-aligned chunks of
+/// `chunk_len` bytes or more, reusing buffers from `free`.
+#[cfg(feature = "rapidgzip")]
+struct ChunkWriter {
+    chunk_len: usize,
+    slack: usize,
+    search_from: usize,
+    free: Receiver<Vec<u8>>,
+    chunks: SyncSender<(usize, Vec<u8>)>,
+    buf: Vec<u8>,
+    ticket: usize,
+    stop: Option<Result<()>>,
+}
+
+#[cfg(feature = "rapidgzip")]
+impl Write for ChunkWriter {
+    fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
+        let written = data.len();
+        while !data.is_empty() {
+            if self.buf.capacity() == 0 {
+                self.buf = self.free.try_recv().unwrap_or_default();
+            }
+            let target = self.chunk_len + self.slack;
+            let take = target.saturating_sub(self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() < target {
+                break;
+            }
+            let format = match Format::try_from_byte(self.buf[0]) {
+                Ok(format) => format,
+                Err(err) => {
+                    self.stop = Some(Err(err));
+                    return Err(io::Error::other(""));
+                }
+            };
+            if let Some(cut) = format.find_record_start(&self.buf, self.search_from) {
+                let mut next = self.free.try_recv().unwrap_or_default();
+                next.extend_from_slice(&self.buf[cut..]);
+                self.buf.truncate(cut);
+                let chunk = core::mem::replace(&mut self.buf, next);
+                if self.chunks.send((self.ticket, chunk)).is_err() {
+                    self.stop = Some(Ok(()));
+                    return Err(io::Error::other(""));
+                }
+                self.ticket += 1;
+                self.slack = self.chunk_len.div_ceil(16);
+                self.search_from = self.chunk_len;
+            } else {
+                if format == Format::Fasta {
+                    self.search_from = self.buf.len();
+                }
+                self.slack = (self.buf.len() - self.chunk_len) * 2;
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rapidgzip")]
+fn send_gzip(
+    source: &(impl rapidgzip_core::ReadAt + ?Sized),
+    threads: usize,
+    chunk_len: usize,
+    free: Receiver<Vec<u8>>,
+    chunks: SyncSender<(usize, Vec<u8>)>,
+) -> Result<()> {
+    let decoder = rapidgzip_core::Decoder::builder()
+        .decoder_threads(threads)
+        .build()
+        .map_err(|e| Error::decompression(e.to_string()))?;
+    let mut writer = ChunkWriter {
+        chunk_len,
+        slack: chunk_len.div_ceil(16),
+        search_from: chunk_len,
+        free,
+        chunks,
+        buf: Vec::new(),
+        ticket: 0,
+        stop: None,
+    };
+    match decoder.decode(source, &mut writer) {
+        Ok(_) => {
+            if !writer.buf.is_empty() {
+                let _ = writer.chunks.send((writer.ticket, writer.buf));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(stop) = writer.stop {
+                return stop;
+            }
+            match err {
+                rapidgzip_core::DecodeError::Io { source, .. } => {
+                    Err(io::Error::new(source.kind(), source).into())
+                }
+                other => Err(Error::decompression(other.to_string())),
+            }
+        }
     }
 }
 
@@ -594,7 +740,7 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
 
     /// Creates a parallel parser for a file on disk using zero-copy memory mapping (`mmap`).
     ///
-    /// Supports uncompressed files, BGZF blocked gzip, and multi-frame Zstandard (`pzstd`).
+    /// Supports uncompressed files, gzip, BGZF, and Zstandard.
     /// Yields maximum throughput on local SSD/NVMe storage.
     ///
     /// Also see [`from_file`](Self::from_file) for streaming multi-reader mode with bounded memory.
@@ -615,8 +761,9 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
 
     /// Sets the number of worker threads.
     ///
-    /// A single-frame zstd stream is also decompressed with this many threads, on top of the
-    /// workers: the two stages wait for each other, so about `threads` threads run at a time.
+    /// Single-frame zstd inputs (and plain gzip with the `rapidgzip` feature) are also
+    /// decompressed with this many threads, on top of the workers: the two stages wait
+    /// for each other, so about `threads` threads run at a time.
     #[inline]
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);

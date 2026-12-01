@@ -197,7 +197,8 @@
 //! For multi-threaded processing, [`ParallelFastxParser`] can parse files in parallel across worker threads.
 //! Like [`FastxParser`], it can be created using [`from_file`](ParallelFastxParser::from_file) or [`from_file_mmap`](ParallelFastxParser::from_file_mmap) (see [Input](#input)).
 //!
-//! For compressed data, multi-block BGZF and multi-frame zstd files are automatically decompressed in parallel.
+//! For compressed data, multi-block BGZF and multi-frame zstd files are automatically decompressed in parallel
+//! (as well as plain gzip with the `rapidgzip` [feature](#crate-features)).
 //!
 //! Process records across threads with [`for_each`](ParallelFastxParser::for_each):
 //!
@@ -274,6 +275,7 @@
 //!
 //! Helicase supports transparent decompression in `from_file`, `from_file_mmap` and `from_reader` (see [Input](#input)), automatically detecting the following formats from the first bytes:
 //! - `gz` (default) for gzip and BGZF using [sirocco](https://github.com/srijs/sirocco)
+//! - `rapidgzip` (optional, enables `gz`) for parallel decompression of plain gzip files using [rapidgzip-core](https://github.com/COMBINE-lab/rapidgzip-rust)
 //! - `zstd` (default) for zstd, including multi-frame files, using [zefiro](https://github.com/imartayan/zefiro)
 //! - `bz2` for bzip2
 //! - `xz` for xz

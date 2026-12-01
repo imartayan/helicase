@@ -66,6 +66,88 @@ fn stream_stops_on_error() {
     assert!(count_stream(b"xyz\n".repeat(100).as_slice(), 2, 100).is_err());
 }
 
+#[cfg(feature = "gz")]
+fn gz_compress(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+#[cfg(feature = "gz")]
+#[test]
+fn gzip_chunks_match_sequential() {
+    for gen_records in [FastxGen::fasta, FastxGen::fastq] {
+        let records = |n, len| gen_records(n, len).with_seed(len as u64).generate_bytes();
+        let lens = [
+            (1, 20_000),
+            (300, 50),
+            (1, 50_000),
+            (2, 30_000),
+            (100, 10),
+            (1, 40_000),
+        ];
+        let input: Vec<u8> = lens.iter().flat_map(|&(n, len)| records(n, len)).collect();
+        let expected = count(FastxParser::from_slice(&input).unwrap()).unwrap();
+        let gz = gz_compress(&input);
+        for threads in [1, 3] {
+            for chunk_len in [100, 4096] {
+                let mut parser = ParallelFastxParser::<CONFIG>::from_slice(&gz).threads(threads);
+                parser.max_chunk_len = chunk_len;
+                let counts = parser
+                    .for_each_with(
+                        || (0, 0),
+                        |acc, p| {
+                            let (records, len) = count(p)?;
+                            *acc = (acc.0 + records, acc.1 + len);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                let res = counts
+                    .into_iter()
+                    .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                assert_eq!(res, expected, "{threads} threads, chunks of {chunk_len}");
+            }
+        }
+    }
+    let empty_gz = gz_compress(b"");
+    let counts = ParallelFastxParser::<CONFIG>::from_slice(&empty_gz)
+        .threads(2)
+        .for_each_with(
+            || 0,
+            |acc, p| {
+                *acc += count(p)?.0;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(counts.into_iter().sum::<usize>(), 0);
+}
+
+#[cfg(feature = "gz")]
+#[test]
+fn gzip_stops_on_error() {
+    let gz = gz_compress(&FastxGen::fasta(1000, 100).generate_bytes());
+    let mut parser = ParallelFastxParser::<CONFIG>::from_slice(&gz).threads(2);
+    parser.max_chunk_len = 100;
+    let err = parser.for_each(|_| Err("stop".into())).unwrap_err();
+    assert!(err.to_string().contains("stop"), "{err}");
+
+    let bad_fastx = gz_compress(&b"xyz\n".repeat(200));
+    let mut parser = ParallelFastxParser::<CONFIG>::from_slice(&bad_fastx).threads(2);
+    parser.max_chunk_len = 100;
+    let err = parser
+        .for_each(|p| {
+            for e in p {
+                e?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err.kind(), ErrorKind::InvalidRecordStart { .. }));
+}
+
 #[test]
 fn thread_file_follows_path() {
     let dir = std::env::temp_dir();

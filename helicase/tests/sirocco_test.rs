@@ -445,4 +445,82 @@ mod tests {
             assert_eq!(count_records(parser), 2000, "threads={threads}");
         }
     }
+
+    #[test]
+    fn test_parallel_plain_gzip_sources_and_errors() {
+        let fastq = generate_test_fastq(5000);
+        let encode_gz = |bytes: &[u8]| {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap()
+        };
+        let single = encode_gz(&fastq);
+        let concat = [single.clone(), encode_gz(&generate_test_fastq(2000))].concat();
+        let path = std::env::temp_dir().join("test_helicase_parallel_plain_gzip.fastq.gz");
+
+        for (data, expected) in [(&single, 5000), (&concat, 7000)] {
+            std::fs::write(&path, data).unwrap();
+            for threads in [1, 4] {
+                assert_eq!(
+                    count_records(ParallelFastxParser::<CONFIG>::from_slice(data).threads(threads)),
+                    expected
+                );
+                assert_eq!(
+                    count_records(
+                        ParallelFastxParser::<CONFIG>::from_file(&path)
+                            .unwrap()
+                            .threads(threads)
+                    ),
+                    expected
+                );
+                assert_eq!(
+                    count_records(
+                        ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
+                            .unwrap()
+                            .threads(threads)
+                    ),
+                    expected
+                );
+            }
+        }
+
+        // Corrupted CRC32 trailer and truncated stream must error on parallel gzip
+        let mut bad_crc = single.clone();
+        let crc_pos = bad_crc.len() - 8;
+        bad_crc[crc_pos] ^= 0xFF;
+        let mut truncated = single;
+        truncated.truncate(truncated.len() - 10);
+
+        for (bad, expect_checksum) in [(&bad_crc, true), (&truncated, false)] {
+            std::fs::write(&path, bad).unwrap();
+            for parser in [
+                ParallelFastxParser::<CONFIG>::from_slice(bad).threads(4),
+                ParallelFastxParser::<CONFIG>::from_file(&path)
+                    .unwrap()
+                    .threads(4),
+                ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
+                    .unwrap()
+                    .threads(4),
+            ] {
+                let err = parser
+                    .for_each(|p| {
+                        for e in p {
+                            e?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                if expect_checksum {
+                    let msg = err.to_string().to_lowercase();
+                    assert!(
+                        msg.contains("crc32")
+                            || msg.contains("checksum")
+                            || msg.contains("corrupt"),
+                        "{msg}"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }

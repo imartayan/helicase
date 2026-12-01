@@ -59,17 +59,27 @@ impl Format {
     /// Returns the index of the first record starting at or after `pos` (always after a newline),
     /// or `None` if there is none or a FASTQ header is cut by the end of `data`.
     pub fn find_record_start(self, data: &[u8], pos: usize) -> Option<usize> {
-        let mut start = pos.saturating_sub(1);
-        while let Some(newline) = memchr::memchr(b'\n', data.get(start..)?) {
-            let cand = start + newline + 1;
-            let is_valid = match self {
-                Self::Fasta => data.get(cand) == Some(&b'>'),
-                Self::Fastq => data.get(cand) == Some(&b'@') && is_fastq_header(&data[cand..])?,
-            };
-            if is_valid {
-                return Some(cand);
+        match self {
+            Self::Fasta => {
+                let mut start = pos.max(1);
+                while let Some(offset) = memchr::memchr(b'>', data.get(start..)?) {
+                    let cand = start + offset;
+                    if data[cand - 1] == b'\n' {
+                        return Some(cand);
+                    }
+                    start = cand + 1;
+                }
             }
-            start = cand;
+            Self::Fastq => {
+                let mut start = pos.saturating_sub(1);
+                while let Some(newline) = memchr::memchr(b'\n', data.get(start..)?) {
+                    let cand = start + newline + 1;
+                    if data.get(cand) == Some(&b'@') && is_fastq_header(&data[cand..])? {
+                        return Some(cand);
+                    }
+                    start = cand;
+                }
+            }
         }
         None
     }

@@ -201,8 +201,11 @@ where
             let (ticket, mut chunk): (usize, Vec<u8>) = chunks.lock().unwrap().recv().ok()?;
             let res =
                 FastxParser::from_slice(&chunk).and_then(|p| (self.process)(state, ticket, p));
+            let was_small = chunk.len() <= 2 * chunk_len;
             chunk.clear();
-            chunk.shrink_to(2 * chunk_len);
+            if was_small {
+                chunk.shrink_to(2 * chunk_len);
+            }
             let _ = free_sender.send(chunk);
             Some(res)
         };
@@ -392,6 +395,7 @@ fn send_chunks(
         let mut buf = free.try_recv().unwrap_or_default();
         buf.append(&mut carry);
         let from = buf.len() + chunk_len;
+        let mut search_from = from;
         // Read ahead to find the next record start, doubling for long records
         let mut slack = chunk_len.div_ceil(16);
         let (cut, eof) = loop {
@@ -399,8 +403,12 @@ fn send_chunks(
             if (&mut reader).take(missing as u64).read_to_end(&mut buf)? < missing {
                 break (buf.len(), true);
             }
-            if let Some(cut) = Format::try_from_byte(buf[0])?.find_record_start(&buf, from) {
+            let format = Format::try_from_byte(buf[0])?;
+            if let Some(cut) = format.find_record_start(&buf, search_from) {
                 break (cut, false);
+            }
+            if format == Format::Fasta {
+                search_from = buf.len();
             }
             slack *= 2;
         };

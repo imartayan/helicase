@@ -29,6 +29,9 @@ pub struct Frame {
 }
 
 pub(super) trait FrameSource: Sized + Send {
+    // Positions the source on the first frame starting at or after `pos`, stopping at `limit`.
+    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()>;
+
     // Next non-empty frame starting before the limit, with its compressed bytes.
     fn next_frame(&mut self) -> io::Result<Option<(Frame, &[u8])>>;
 }
@@ -142,29 +145,14 @@ pub(super) struct BgzfBlocks<'a> {
 
 #[cfg(feature = "gz")]
 impl<'a> BgzfBlocks<'a> {
-    // Starts at the first block header at or after `pos`, accepted if the next block (or the
-    // end of the input) follows it. `pos` can be anywhere.
-    pub(super) fn new(source: FramesSource<'a>, pos: usize, limit: usize) -> io::Result<Self> {
-        let mut blocks = Self {
+    pub(super) const fn new(source: FramesSource<'a>) -> Self {
+        Self {
             source,
-            pos,
-            limit,
+            pos: 0,
+            limit: 0,
             window: Vec::new(),
             window_start: 0,
-        };
-        blocks.fill(pos, RESYNC_LEN)?;
-        let h = blocks.bytes_from(pos);
-        // The input starts with a block: a bad one is reported when read, never skipped
-        let found = (0..h.len().min(MAX_BGZF_BLOCK_LEN)).find(|&i| {
-            pos + i == 0
-                || bgzf_block_len(&h[i..]).is_some_and(|len| {
-                    h.get(i + len..)
-                        .is_some_and(|next| next.is_empty() || bgzf_block_len(next).is_some())
-                })
-        });
-        // The previous chunk reports the invalid data it will meet
-        blocks.pos = found.map_or(limit, |i| pos + i);
-        Ok(blocks)
+        }
     }
 
     // Makes the window hold at least `len` bytes from `pos`, unless the file ends first.
@@ -196,6 +184,25 @@ impl<'a> BgzfBlocks<'a> {
 
 #[cfg(feature = "gz")]
 impl FrameSource for BgzfBlocks<'_> {
+    // Starts at the first block header at or after `pos`, accepted if the next block (or the
+    // end of the input) follows it. `pos` can be anywhere.
+    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()> {
+        self.limit = limit;
+        self.fill(pos, RESYNC_LEN)?;
+        let h = self.bytes_from(pos);
+        // The input starts with a block: a bad one is reported when read, never skipped
+        let found = (0..h.len().min(MAX_BGZF_BLOCK_LEN)).find(|&i| {
+            pos + i == 0
+                || bgzf_block_len(&h[i..]).is_some_and(|len| {
+                    h.get(i + len..)
+                        .is_some_and(|next| next.is_empty() || bgzf_block_len(next).is_some())
+                })
+        });
+        // The previous chunk reports the invalid data it will meet
+        self.pos = found.map_or(limit, |i| pos + i);
+        Ok(())
+    }
+
     fn next_frame(&mut self) -> io::Result<Option<(Frame, &[u8])>> {
         loop {
             let pos = self.pos;
@@ -292,6 +299,7 @@ pub(super) fn index_zstd_frames(reader: &mut (impl Read + Seek)) -> Option<Vec<F
 #[cfg(feature = "zstd")]
 pub(super) struct ZstdFrames<'a> {
     source: FramesSource<'a>,
+    all_frames: &'a [Frame],
     frames: &'a [Frame],
     limit: usize,
     buf: Vec<u8>,
@@ -299,24 +307,29 @@ pub(super) struct ZstdFrames<'a> {
 
 #[cfg(feature = "zstd")]
 impl<'a> ZstdFrames<'a> {
-    pub(super) fn new(
-        source: FramesSource<'a>,
-        frames: &'a [Frame],
-        pos: usize,
-        limit: usize,
-    ) -> io::Result<Self> {
-        Ok(Self {
+    pub(super) const fn new(source: FramesSource<'a>, frames: &'a [Frame]) -> Self {
+        Self {
             source,
-            // The frame whose middle is the first at or after `pos`, to round to the nearest
-            frames: &frames[frames.partition_point(|f| f.comp_offset + f.comp_len / 2 < pos)..],
-            limit,
+            all_frames: frames,
+            frames: &[],
+            limit: 0,
             buf: Vec::new(),
-        })
+        }
     }
 }
 
 #[cfg(feature = "zstd")]
 impl FrameSource for ZstdFrames<'_> {
+    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()> {
+        // The frame whose middle is the first at or after `pos`, to round to the nearest
+        let idx = self
+            .all_frames
+            .partition_point(|f| f.comp_offset + f.comp_len / 2 < pos);
+        self.frames = &self.all_frames[idx..];
+        self.limit = limit;
+        Ok(())
+    }
+
     fn next_frame(&mut self) -> io::Result<Option<(Frame, &[u8])>> {
         let Some((&frame, rest)) = self
             .frames
@@ -340,17 +353,17 @@ impl FrameSource for ZstdFrames<'_> {
 }
 
 // Decompressed data from position `start` to `end`, as (frame offset, offset in the frame).
-struct FrameRangeReader<S, D> {
-    frames: S,
+struct FrameRangeReader<'a, S, D> {
+    frames: &'a mut S,
     start: (usize, usize),
     end: (usize, usize),
-    decoder: D,
-    buf: Vec<u8>,
+    decoder: &'a mut D,
+    buf: &'a mut Vec<u8>,
     pos: usize,
     len: usize,
 }
 
-impl<S: FrameSource, D: FrameDecoder> Read for FrameRangeReader<S, D> {
+impl<S: FrameSource, D: FrameDecoder> Read for FrameRangeReader<'_, S, D> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         while self.pos >= self.len {
             let Some((frame, bytes)) = self.frames.next_frame()? else {
@@ -361,10 +374,9 @@ impl<S: FrameSource, D: FrameDecoder> Read for FrameRangeReader<S, D> {
                 // Only the bytes before the end of the range are needed
                 let len = self.end.1;
                 self.decoder
-                    .decode_prefix(bytes, frame.uncomp_len, len, &mut self.buf)?;
+                    .decode_prefix(bytes, frame.uncomp_len, len, self.buf)?;
             } else {
-                self.decoder
-                    .decode(bytes, frame.uncomp_len, &mut self.buf)?;
+                self.decoder.decode(bytes, frame.uncomp_len, self.buf)?;
             }
             self.pos = if frame.comp_offset == self.start.0 {
                 self.start.1
@@ -380,21 +392,40 @@ impl<S: FrameSource, D: FrameDecoder> Read for FrameRangeReader<S, D> {
     }
 }
 
+// Per-worker scratch state reused across boundary scans and chunks in `run_frames`.
+struct FrameScratch<S, D> {
+    frames: S,
+    decoder: Option<D>,
+    frame_buf: Vec<u8>,
+    reader_buf: Vec<u8>,
+}
+
+impl<S, D: FrameDecoder> FrameScratch<S, D> {
+    fn new(frames: S) -> Self {
+        Self {
+            frames,
+            decoder: None,
+            frame_buf: Vec::new(),
+            reader_buf: Vec::new(),
+        }
+    }
+}
+
 // First record starting in the frames, as (frame offset, offset in the frame).
-fn find_record_start_in_frames<D: FrameDecoder>(
-    mut frames: impl FrameSource,
+fn find_record_start_in_frames<S: FrameSource, D: FrameDecoder>(
+    frames: &mut S,
+    decoder: &mut D,
+    data: &mut Vec<u8>,
     format: Format,
 ) -> Option<(usize, usize)> {
-    let mut data = Vec::new();
-    let mut decoder = D::new().ok()?;
     while let Some((frame, bytes)) = frames.next_frame().ok()? {
         // The record start is usually close to the frame start, so decode a doubling prefix
         let mut len = 64 * 1024;
         while decoder
-            .decode_prefix(bytes, frame.uncomp_len, len, &mut data)
+            .decode_prefix(bytes, frame.uncomp_len, len, data)
             .is_ok()
         {
-            if let Some(cand) = format.find_record_start(&data, 0) {
+            if let Some(cand) = format.find_record_start(data, 0) {
                 return Some((frame.comp_offset, cand));
             }
             if data.len() < len {
@@ -413,16 +444,17 @@ where
     Process: Fn(&mut T, usize, FastxParser<'_, CONFIG>) -> Result<()> + Sync,
     Finish: Fn(T) -> Result<State> + Sync,
 {
-    // `open(pos, limit)` gives the frames starting in `pos..limit` of the `len` compressed bytes.
+    // `new_source()` creates a reusable frame source over the `len` compressed bytes.
     pub(super) fn run_frames<D: FrameDecoder, S: FrameSource>(
         &self,
         len: usize,
-        open: impl Fn(usize, usize) -> io::Result<S> + Sync,
+        new_source: impl Fn() -> S + Sync,
         threads: usize,
         custom_chunks: Option<usize>,
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
-        let mut frames = open(0, len)?;
+        let mut frames = new_source();
+        frames.reset(0, len)?;
         let Some((first, first_bytes)) = frames.next_frame()? else {
             return self.run_single(FastxParser::from_slice(&[]));
         };
@@ -439,23 +471,43 @@ where
             num_chunks,
             threads,
             ((0, 0), (len, 0)),
-            |i| {
-                open(i * len / num_chunks, len)
-                    .ok()
-                    .and_then(|frames| find_record_start_in_frames::<D>(frames, format))
-                    .unwrap_or((len, 0))
+            || FrameScratch::<S, D>::new(new_source()),
+            |scratch, i| {
+                (|| {
+                    scratch.frames.reset(i * len / num_chunks, len).ok()?;
+                    let decoder = match &mut scratch.decoder {
+                        Some(d) => d,
+                        None => scratch.decoder.insert(D::new().ok()?),
+                    };
+                    find_record_start_in_frames(
+                        &mut scratch.frames,
+                        decoder,
+                        &mut scratch.frame_buf,
+                        format,
+                    )
+                })()
+                .unwrap_or((len, 0))
             },
-            |state, ticket, start, end| {
+            |state, scratch, ticket, start, end| {
+                scratch
+                    .frames
+                    .reset(start.0, end.0 + (end.1 > 0) as usize)?;
+                let decoder = match &mut scratch.decoder {
+                    Some(d) => d,
+                    None => scratch.decoder.insert(D::new()?),
+                };
                 let reader = FrameRangeReader {
-                    frames: open(start.0, end.0 + (end.1 > 0) as usize)?,
+                    frames: &mut scratch.frames,
                     start,
                     end,
-                    decoder: D::new()?,
-                    buf: Vec::new(),
+                    decoder,
+                    buf: &mut scratch.frame_buf,
                     pos: 0,
                     len: 0,
                 };
-                (self.process)(state, ticket, FastxParser::from_reader(reader)?)
+                let parser =
+                    FastxParser::from_raw_reader_with_buf(reader, &mut scratch.reader_buf)?;
+                (self.process)(state, ticket, parser)
             },
         )
     }

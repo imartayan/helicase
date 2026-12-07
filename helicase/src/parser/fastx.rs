@@ -131,10 +131,14 @@ impl<'a, const CONFIG: Config> FastxParser<'a, CONFIG> {
         Self::new(ReaderInput::new(reader)?)
     }
 
-    /// Creates a parser reading known-uncompressed bytes directly from `reader`.
+    /// Creates a parser reading known-uncompressed bytes directly from `reader`,
+    /// reusing `buf` across chunks.
     #[inline(always)]
-    pub(crate) fn from_raw_reader<R: std::io::Read + Send + 'a>(reader: R) -> Result<Self> {
-        Self::new(ReaderInput::new_raw(reader)?)
+    pub(crate) fn from_raw_reader_with_buf<R: std::io::Read + Send + 'a>(
+        reader: R,
+        buf: &'a mut Vec<u8>,
+    ) -> Result<Self> {
+        Self::new(ReaderInput::new_raw_with_buf(reader, buf)?)
     }
 
     /// Opens a memory-mapped file, with transparent decompression if compressed.

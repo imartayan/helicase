@@ -195,6 +195,7 @@ impl BufferReceiver {
 /// It supports transparent decompression.
 pub struct ReaderInput<'a, R: Read + 'a> {
     data: Vec<u8>,
+    recycle: Option<&'a mut Vec<u8>>,
     start: usize,
     len: usize,
     pos: usize,
@@ -205,6 +206,18 @@ pub struct ReaderInput<'a, R: Read + 'a> {
     errored: bool,
     compression: Option<CompressionFormat>,
     _phantom: PhantomData<&'a ()>,
+}
+
+impl<R: Read> Drop for ReaderInput<'_, R> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.recycle.take() {
+            if self.data.len() > 2 * BUFFER_LEN {
+                self.data.truncate(BUFFER_LEN);
+                self.data.shrink_to(BUFFER_LEN);
+            }
+            *slot = take(&mut self.data);
+        }
+    }
 }
 
 impl<'a, R: Read + 'a> ReaderInput<'a, R> {
@@ -308,9 +321,18 @@ impl<'a, R: Read + 'a> ReaderInput<'a, R> {
     }
 
     /// Creates an input reading known-uncompressed bytes directly from `reader`,
-    /// skipping `BufReader` and compression detection.
-    pub(crate) fn new_raw(reader: R) -> io::Result<Self> {
-        Self::with_source(Source::Direct(ReaderDecoder::Raw(reader)), None)
+    /// reusing `buf` across chunks and returning it on drop.
+    pub(crate) fn new_raw_with_buf(reader: R, buf: &'a mut Vec<u8>) -> io::Result<Self> {
+        let mut data = take(buf);
+        if data.len() < BUFFER_LEN {
+            data.resize(BUFFER_LEN, 0);
+        }
+        Self::with_buf(
+            Source::Direct(ReaderDecoder::Raw(reader)),
+            None,
+            data,
+            Some(buf),
+        )
     }
 
     // `zstd_threads` is the number of threads zefiro may use to decompress a frame.
@@ -348,8 +370,18 @@ impl<'a, R: Read + 'a> ReaderInput<'a, R> {
             Source::Direct(_) => vec![0; BUFFER_LEN],
             Source::ReadAhead(_) => vec![0; 64],
         };
+        Self::with_buf(source, compression, data, None)
+    }
+
+    fn with_buf(
+        source: Source<R>,
+        compression: Option<CompressionFormat>,
+        data: Vec<u8>,
+        recycle: Option<&'a mut Vec<u8>>,
+    ) -> io::Result<Self> {
         let mut s = Self {
             data,
+            recycle,
             start: 0,
             len: 0,
             pos: 0,

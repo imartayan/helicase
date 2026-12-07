@@ -135,13 +135,15 @@ where
         Ok(vec![(self.finish)(state)?])
     }
 
-    fn run_workers(
+    fn run_workers_with<W>(
         &self,
         threads: usize,
-        work: impl Fn(&mut T, usize) -> Option<Result<()>> + Sync,
+        init_scratch: impl Fn() -> W + Sync,
+        work: impl Fn(&mut T, &mut W, usize) -> Option<Result<()>> + Sync,
     ) -> Result<Vec<State>> {
         let next_ticket = &AtomicUsize::new(threads);
         let stop = &AtomicBool::new(false);
+        let init_scratch = &init_scratch;
         let work = &work;
         std::thread::scope(|scope| {
             // Collected to spawn all the threads before joining them.
@@ -150,9 +152,10 @@ where
                 .map(|worker| {
                     scope.spawn(move || -> Result<State> {
                         let mut state = (self.init)(worker);
+                        let mut scratch = init_scratch();
                         let mut ticket = worker;
                         while !stop.load(Ordering::Relaxed)
-                            && let Some(res) = work(&mut state, ticket)
+                            && let Some(res) = work(&mut state, &mut scratch, ticket)
                         {
                             res.inspect_err(|_| stop.store(true, Ordering::Relaxed))?;
                             ticket = next_ticket.fetch_add(1, Ordering::Relaxed);
@@ -165,14 +168,24 @@ where
         })
     }
 
+    fn run_workers(
+        &self,
+        threads: usize,
+        work: impl Fn(&mut T, usize) -> Option<Result<()>> + Sync,
+    ) -> Result<Vec<State>> {
+        self.run_workers_with(threads, || (), |state, (), ticket| work(state, ticket))
+    }
+
     /// Parses `num_chunks` chunks delimited by `split`, an empty chunk gives an empty parser.
-    fn run_chunks<P>(
+    /// Each worker thread owns a scratch value created by `init_scratch` and reused across chunks.
+    fn run_chunks<P, W>(
         &self,
         num_chunks: usize,
         threads: usize,
         (first, last): (P, P),
-        split: impl Fn(usize) -> P + Sync,
-        parse_chunk: impl Fn(&mut T, usize, P, P) -> Result<()> + Sync,
+        init_scratch: impl Fn() -> W + Sync,
+        split: impl Fn(&mut W, usize) -> P + Sync,
+        parse_chunk: impl Fn(&mut T, &mut W, usize, P, P) -> Result<()> + Sync,
     ) -> Result<Vec<State>>
     where
         P: Copy + Send + Sync,
@@ -180,10 +193,18 @@ where
         let splits: Vec<OnceLock<P>> = (0..=num_chunks).map(|_| OnceLock::new()).collect();
         let _ = splits[0].set(first);
         let _ = splits[num_chunks].set(last);
-        let split_at = |i: usize| *splits[i].get_or_init(|| split(i));
-        self.run_workers(threads.min(num_chunks), |state, i| {
-            (i < num_chunks).then(|| parse_chunk(state, i, split_at(i), split_at(i + 1)))
-        })
+        self.run_workers_with(
+            threads.min(num_chunks),
+            init_scratch,
+            |state, scratch, i| {
+                if i >= num_chunks {
+                    return None;
+                }
+                let start = *splits[i].get_or_init(|| split(scratch, i));
+                let end = *splits[i + 1].get_or_init(|| split(scratch, i + 1));
+                Some(parse_chunk(state, scratch, i, start, end))
+            },
+        )
     }
 
     fn run_stream(
@@ -237,12 +258,13 @@ where
             num_chunks,
             threads,
             (0, data.len()),
-            |i| {
+            || (),
+            |(), i| {
                 format
                     .find_record_start(data, i * chunk_len)
                     .unwrap_or(data.len())
             },
-            |state, ticket, start, end| {
+            |state, (), ticket, start, end| {
                 (self.process)(state, ticket, FastxParser::from_slice(&data[start..end])?)
             },
         )
@@ -285,7 +307,7 @@ where
                     if let Some(len) = frames::bgzf_input_len(source)? {
                         return self.run_frames::<frames::BgzfDecoder, _>(
                             len,
-                            |pos, limit| frames::BgzfBlocks::new(source, pos, limit),
+                            || frames::BgzfBlocks::new(source),
                             threads,
                             custom_chunks,
                             max_chunk_len,
@@ -307,7 +329,7 @@ where
                         let len = zstd_frames.last().map_or(0, |f| f.comp_offset + f.comp_len);
                         return self.run_frames::<frames::ZstdDecoder, _>(
                             len,
-                            |pos, limit| frames::ZstdFrames::new(source, &zstd_frames, pos, limit),
+                            || frames::ZstdFrames::new(source, &zstd_frames),
                             threads,
                             custom_chunks,
                             max_chunk_len,
@@ -365,15 +387,19 @@ where
             num_chunks,
             threads,
             (0, file_len),
-            |i| {
+            || (Vec::new(), Vec::new()),
+            |(probe_buf, _), i| {
                 let pos = i as u64 * chunk_len;
-                with_thread_file(path, |f| probe_file_record_start(f, pos, file_len, format))
-                    .unwrap_or(pos)
+                with_thread_file(path, |f| {
+                    probe_file_record_start(f, pos, file_len, format, probe_buf)
+                })
+                .unwrap_or(pos)
             },
-            |state, ticket, start, end| {
+            |state, (_, reader_buf), ticket, start, end| {
                 with_thread_file(path, |file| {
                     file.seek(SeekFrom::Start(start))?;
-                    let parser = FastxParser::from_raw_reader(file.take(end - start))?;
+                    let parser =
+                        FastxParser::from_raw_reader_with_buf(file.take(end - start), reader_buf)?;
                     (self.process)(state, ticket, parser)
                 })
             },
@@ -427,11 +453,14 @@ fn probe_file_record_start(
     approx_pos: u64,
     file_len: u64,
     format: Format,
+    buf: &mut Vec<u8>,
 ) -> Result<u64> {
     if approx_pos == 0 || approx_pos >= file_len {
         return Ok(approx_pos.min(file_len));
     }
-    let mut buf = vec![0u8; 64 * 1024];
+    if buf.len() < 64 * 1024 {
+        buf.resize(64 * 1024, 0);
+    }
     let mut probe_pos = approx_pos.saturating_sub(1);
     loop {
         file.seek(SeekFrom::Start(probe_pos))?;

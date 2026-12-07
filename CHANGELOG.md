@@ -3,6 +3,14 @@
 <!-- next-header -->
 ## [Unreleased]
 
+- Add optional `rapidgzip` feature (enables `gz`) for parallel decompression of plain gzip files in `ParallelFastxParser` using `rapidgzip-core`.
+- Allow parallel BGZF decoding without a trailing empty BGZF EOF marker (#6).
+- Speed up `split_non_actg` and `skip_non_actg` bitpacking by using the line index (including on N-containing reads).
+- Speed up SIMD bitpacking (`PackedDNA` and `ColumnarDNA`), 4-line batched wrapped FASTA parsing, and `FastxParser` dispatch on slice and file inputs.
+- Reduce allocation and I/O overhead in `ParallelFastxParser` by skipping redundant `BufReader`/compression detection on uncompressed and frame chunks, reusing per-worker decoders and buffers across chunks (#8), and speeding up FASTA boundary scanning and buffer reuse on long records.
+- Bump `sirocco` to 0.4 and `zefiro` to 1.1.
+- Fix `FastqParser` indexed mode when quality or DNA chunks are enabled.
+
 ## 1.3.0
 
 - `FastaParser` and `FastqParser` have their own constructors (`from_file`, `from_slice`...), the `From*` input traits are deprecated.

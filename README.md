@@ -57,9 +57,8 @@ fn main() -> std::io::Result<()> {
 
 ### Input
 
-Files are opened with `from_file` or `from_file_mmap`, and generic streams with `from_reader`.
-All three support [transparent decompression](#decompression) on `FastxParser`, `FastaParser`, `FastqParser` and `ParallelFastxParser`, except `from_file_mmap` of `FastaParser` and `FastqParser`, which rejects compressed files.
-In-memory slices (`from_slice`) are parsed as is, except by `ParallelFastxParser` which also decompresses them.
+Files are opened with `from_file` or `from_file_mmap`, generic streams with `from_reader`, and in-memory buffers with `from_slice`.
+Files and streams are [decompressed transparently](#decompression) (gzip, BGZF, zstd, bzip2, xz), while `from_slice` parses raw bytes directly.
 
 ### Adjusting the configuration
 
@@ -169,7 +168,7 @@ fn main() -> std::io::Result<()> {
 For multi-threaded processing, `ParallelFastxParser` can parse files in parallel across worker threads.
 Like `FastxParser`, it can be created using `from_file` or `from_file_mmap` (see [Input](#input)).
 
-For compressed data, multi-block BGZF and multi-frame zstd files are automatically decompressed in parallel.
+For compressed data, BGZF and zstd files are automatically decompressed in parallel, as well as plain gzip with the `rapidgzip` [feature](#crate-features).
 
 Process records across threads with `for_each`:
 
@@ -232,6 +231,7 @@ This is useful for [hashing *k*-mers](https://github.com/rust-seq/seq-hash) or [
 
 Helicase supports transparent decompression in `from_file`, `from_file_mmap` and `from_reader` (see [Input](#input)), automatically detecting the following formats from the first bytes:
 - `gz` (default) for gzip and BGZF using [sirocco](https://github.com/srijs/sirocco)
+- `rapidgzip` (optional, enables `gz`) for parallel decompression of plain gzip files using [rapidgzip-core](https://github.com/COMBINE-lab/rapidgzip-rust)
 - `zstd` (default) for zstd, including multi-frame files, using [zefiro](https://github.com/imartayan/zefiro)
 - `bz2` for bzip2
 - `xz` for xz

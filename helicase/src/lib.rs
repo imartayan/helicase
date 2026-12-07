@@ -56,10 +56,9 @@
 //! ```
 //! ## Input
 //!
-//! Files are opened with [`from_file`](FastxParser::from_file) or [`from_file_mmap`](FastxParser::from_file_mmap), and generic streams with [`from_reader`](FastxParser::from_reader).
-//! All three support [transparent decompression](#decompression) on [`FastxParser`], [`FastaParser`](parser::FastaParser), [`FastqParser`](parser::FastqParser) and [`ParallelFastxParser`].
-//! `FastxParser::from_file_mmap` memory-maps the file for zero-copy parsing on uncompressed data, while the `from_file_mmap` of `FastaParser` and `FastqParser` rejects compressed files.
-//! In-memory slices ([`from_slice`](FastxParser::from_slice)) are parsed as is, except by `ParallelFastxParser` which also decompresses them.
+//! Files are opened with [`from_file`](FastxParser::from_file) or [`from_file_mmap`](FastxParser::from_file_mmap),
+//! generic streams with [`from_reader`](FastxParser::from_reader), and in-memory buffers with [`from_slice`](FastxParser::from_slice).
+//! Files and streams are [decompressed transparently](#decompression) (gzip, BGZF, zstd, bzip2, xz), while `from_slice` parses raw bytes directly.
 //!
 //! ## Adjusting the configuration
 //!
@@ -197,8 +196,7 @@
 //! For multi-threaded processing, [`ParallelFastxParser`] can parse files in parallel across worker threads.
 //! Like [`FastxParser`], it can be created using [`from_file`](ParallelFastxParser::from_file) or [`from_file_mmap`](ParallelFastxParser::from_file_mmap) (see [Input](#input)).
 //!
-//! For compressed data, multi-block BGZF and multi-frame zstd files are automatically decompressed in parallel
-//! (as well as plain gzip with the `rapidgzip` [feature](#crate-features)).
+//! For compressed data, BGZF and zstd files are automatically decompressed in parallel, as well as plain gzip with the `rapidgzip` [feature](#crate-features).
 //!
 //! Process records across threads with [`for_each`](ParallelFastxParser::for_each):
 //!
@@ -264,7 +262,7 @@
 //!
 //! ## Standard library (`std`)
 //!
-//! Enabled by default and required for now. With `default-features = false`, enable it explicitly, e.g. `features = ["std", "zstd"]`.
+//! Enabled by default. Without it (`default-features = false`), only slices can be parsed (no files, readers, decompression or multi-threading), e.g. for WebAssembly.
 //!
 //! ## Packed-seq (`packed-seq`)
 //!
@@ -279,6 +277,8 @@
 //! - `zstd` (default) for zstd, including multi-frame files, using [zefiro](https://github.com/imartayan/zefiro)
 //! - `bz2` for bzip2
 //! - `xz` for xz
+//!
+//! Only `xz` needs a C compiler, the other formats are pure Rust.
 //!
 //! ## No PDEP (`no-pdep`)
 //!

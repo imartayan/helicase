@@ -1,7 +1,7 @@
 //! Parallel multi-chunk parsing.
 //!
-//! Provides work-stealing execution across multiple threads,
-//! for slices, files, and streams decompressed by a single thread.
+//! Provides work-stealing execution across multiple threads
+//! for slices, files, and streams, with parallel decompression for BGZF, zstd, and plain gzip (`rapidgzip` feature).
 
 use crate::config::*;
 use crate::input::*;

@@ -3,6 +3,8 @@
 <!-- next-header -->
 ## [Unreleased]
 
+## 1.4.0
+
 - Add optional `rapidgzip` feature (enables `gz`) for parallel decompression of plain gzip files in `ParallelFastxParser` using `rapidgzip-core`.
 - Allow parallel BGZF decoding without a trailing empty BGZF EOF marker (#6).
 - Speed up `split_non_actg` and `skip_non_actg` bitpacking by using the line index (including on N-containing reads).

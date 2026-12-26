@@ -358,36 +358,40 @@ mod tests {
 
     #[test]
     fn test_parallel_bgzf_larger_than_read_window() {
-        // About 1 MB compressed in 70 blocks, records cross block boundaries
-        let bytes = fastx_gen::FastxGen::fasta(4000, 1000)
-            .with_seed(3)
-            .generate_bytes();
-        let mut blocks: Vec<&[u8]> = bytes.chunks(60_000).collect();
-        let without_eof = encode_bgzf(&blocks);
-        blocks.push(b"");
-        let path = std::env::temp_dir().join("test_helicase_bgzf_large.fa.gz");
-        // The EOF marker is optional
-        for data in [encode_bgzf(&blocks), without_eof] {
-            std::fs::write(&path, &data).unwrap();
-            for chunks in [3, 7, 64] {
-                let count = count_records(
-                    ParallelFastxParser::<CONFIG>::from_slice(&data)
-                        .threads(4)
-                        .chunks(chunks),
-                );
-                assert_eq!(count, 4000, "chunks={chunks} slice");
-                for mmap in [false, true] {
-                    let parser = if mmap {
-                        ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
-                    } else {
-                        ParallelFastxParser::<CONFIG>::from_file(&path)
-                    };
-                    let count = count_records(parser.unwrap().threads(4).chunks(chunks));
-                    assert_eq!(count, 4000, "chunks={chunks} mmap={mmap}");
+        // About 1 MB compressed in 70 blocks, records cross block boundaries. With 1 Mbp
+        // records, most chunks hold no record start. The file is removed and written again
+        // between datasets: the file cached by the calling thread must not be reused.
+        for (records, len) in [(4000, 1000), (4, 1_000_000)] {
+            let bytes = fastx_gen::FastxGen::fasta(records, len)
+                .with_seed(3)
+                .generate_bytes();
+            let mut blocks: Vec<&[u8]> = bytes.chunks(60_000).collect();
+            let without_eof = encode_bgzf(&blocks);
+            blocks.push(b"");
+            let path = std::env::temp_dir().join("test_helicase_bgzf_large.fa.gz");
+            // The EOF marker is optional
+            for data in [encode_bgzf(&blocks), without_eof] {
+                std::fs::write(&path, &data).unwrap();
+                for chunks in [3, 7, 64] {
+                    let count = count_records(
+                        ParallelFastxParser::<CONFIG>::from_slice(&data)
+                            .threads(4)
+                            .chunks(chunks),
+                    );
+                    assert_eq!(count, records, "chunks={chunks} slice");
+                    for mmap in [false, true] {
+                        let parser = if mmap {
+                            ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
+                        } else {
+                            ParallelFastxParser::<CONFIG>::from_file(&path)
+                        };
+                        let count = count_records(parser.unwrap().threads(4).chunks(chunks));
+                        assert_eq!(count, records, "chunks={chunks} mmap={mmap}");
+                    }
                 }
             }
+            let _ = std::fs::remove_file(path);
         }
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

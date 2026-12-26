@@ -401,7 +401,7 @@ struct FrameScratch<S, D> {
 }
 
 impl<S, D: FrameDecoder> FrameScratch<S, D> {
-    fn new(frames: S) -> Self {
+    const fn new(frames: S) -> Self {
         Self {
             frames,
             decoder: None,
@@ -473,20 +473,18 @@ where
             ((0, 0), (len, 0)),
             || FrameScratch::<S, D>::new(new_source()),
             |scratch, i| {
-                (|| {
-                    scratch.frames.reset(i * len / num_chunks, len).ok()?;
-                    let decoder = match &mut scratch.decoder {
-                        Some(d) => d,
-                        None => scratch.decoder.insert(D::new().ok()?),
-                    };
-                    find_record_start_in_frames(
-                        &mut scratch.frames,
-                        decoder,
-                        &mut scratch.frame_buf,
-                        format,
-                    )
-                })()
-                .unwrap_or((len, 0))
+                let window = i * len / num_chunks..(i + 1) * len / num_chunks;
+                scratch.frames.reset(window.start, window.end).ok()?;
+                let decoder = match &mut scratch.decoder {
+                    Some(d) => d,
+                    None => scratch.decoder.insert(D::new().ok()?),
+                };
+                find_record_start_in_frames(
+                    &mut scratch.frames,
+                    decoder,
+                    &mut scratch.frame_buf,
+                    format,
+                )
             },
             |state, scratch, ticket, start, end| {
                 scratch

@@ -118,6 +118,7 @@ where
     fn run(&self, parser: ParallelFastxParser<'_, CONFIG>) -> Result<Vec<State>> {
         let (threads, chunks, max_chunk_len) =
             (parser.threads, parser.chunks, parser.max_chunk_len);
+        THREAD_FILE.with_borrow_mut(|cached| *cached = None);
         match parser.source {
             ParallelSource::Slice(slice) => self.run_bytes(slice, threads, chunks, max_chunk_len),
             ParallelSource::Mmap(path) => {
@@ -179,22 +180,45 @@ where
     }
 
     /// Parses `num_chunks` chunks delimited by `split`, an empty chunk gives an empty parser.
-    /// Each worker thread owns a scratch value created by `init_scratch` and reused across chunks.
+    /// `split(i)` is the first record start between cuts `i` and `i + 1`, if any, so that each
+    /// byte is scanned once when records are longer than chunks. Each worker thread owns a
+    /// scratch value created by `init_scratch` and reused across chunks.
     fn run_chunks<P, W>(
         &self,
         num_chunks: usize,
         threads: usize,
         (first, last): (P, P),
         init_scratch: impl Fn() -> W + Sync,
-        split: impl Fn(&mut W, usize) -> P + Sync,
+        split: impl Fn(&mut W, usize) -> Option<P> + Sync,
         parse_chunk: impl Fn(&mut T, &mut W, usize, P, P) -> Result<()> + Sync,
     ) -> Result<Vec<State>>
     where
         P: Copy + Send + Sync,
     {
         let splits: Vec<OnceLock<P>> = (0..=num_chunks).map(|_| OnceLock::new()).collect();
+        let window_starts: Vec<OnceLock<Option<P>>> =
+            (0..num_chunks).map(|_| OnceLock::new()).collect();
         let _ = splits[0].set(first);
         let _ = splits[num_chunks].set(last);
+        // Each window is scanned once, threads only wait on later cuts and windows (no cycle)
+        let resolve = |scratch: &mut W, i: usize| {
+            *splits[i].get_or_init(|| {
+                let mut j = i;
+                let start = loop {
+                    if let Some(&start) = splits[j].get() {
+                        break start;
+                    }
+                    if let Some(start) = *window_starts[j].get_or_init(|| split(scratch, j)) {
+                        break start;
+                    }
+                    j += 1;
+                };
+                for skipped in &splits[i + 1..=j] {
+                    let _ = skipped.set(start);
+                }
+                start
+            })
+        };
         self.run_workers_with(
             threads.min(num_chunks),
             init_scratch,
@@ -202,8 +226,8 @@ where
                 if i >= num_chunks {
                     return None;
                 }
-                let start = *splits[i].get_or_init(|| split(scratch, i));
-                let end = *splits[i + 1].get_or_init(|| split(scratch, i + 1));
+                let start = resolve(scratch, i);
+                let end = resolve(scratch, i + 1);
                 Some(parse_chunk(state, scratch, i, start, end))
             },
         )
@@ -286,9 +310,12 @@ where
             (0, data.len()),
             || (),
             |(), i| {
-                format
-                    .find_record_start(data, i * chunk_len)
-                    .unwrap_or(data.len())
+                let window_end = if i + 1 < num_chunks {
+                    (i + 1) * chunk_len
+                } else {
+                    data.len()
+                };
+                format.find_record_start(&data[..window_end], i * chunk_len)
             },
             |state, (), ticket, start, end| {
                 (self.process)(state, ticket, FastxParser::from_slice(&data[start..end])?)
@@ -430,10 +457,15 @@ where
             || (Vec::new(), Vec::new()),
             |(probe_buf, _), i| {
                 let pos = i as u64 * chunk_len;
+                let window_end = if i + 1 < num_chunks {
+                    pos + chunk_len
+                } else {
+                    file_len
+                };
                 with_thread_file(path, |f| {
-                    probe_file_record_start(f, pos, file_len, format, probe_buf)
+                    probe_file_record_start(f, pos, window_end, file_len, format, probe_buf)
                 })
-                .unwrap_or(pos)
+                .unwrap_or(Some(pos))
             },
             |state, (_, reader_buf), ticket, start, end| {
                 with_thread_file(path, |file| {
@@ -593,44 +625,49 @@ fn send_gzip(
     }
 }
 
-/// Probes a file to determine the record boundary starting at or after `approx_pos`.
+/// Probes a file for the first record start in `approx_pos..window_end`, if any.
 fn probe_file_record_start(
     file: &mut File,
     approx_pos: u64,
+    window_end: u64,
     file_len: u64,
     format: Format,
     buf: &mut Vec<u8>,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     if approx_pos == 0 || approx_pos >= file_len {
-        return Ok(approx_pos.min(file_len));
+        return Ok(Some(approx_pos.min(file_len)));
     }
     if buf.len() < 64 * 1024 {
         buf.resize(64 * 1024, 0);
     }
     let mut probe_pos = approx_pos.saturating_sub(1);
-    loop {
+    while probe_pos + 1 < window_end {
         file.seek(SeekFrom::Start(probe_pos))?;
         let to_read = ((file_len - probe_pos) as usize).min(buf.len());
         if to_read == 0 {
-            return Ok(file_len);
+            break;
         }
         file.read_exact(&mut buf[..to_read])?;
         let approx_in_slice = approx_pos.saturating_sub(probe_pos) as usize;
         if let Some(cand) = format.find_record_start(&buf[..to_read], approx_in_slice) {
-            return Ok(probe_pos + cand as u64);
+            let start = probe_pos + cand as u64;
+            return Ok((start < window_end).then_some(start));
         }
         if probe_pos + to_read as u64 >= file_len {
-            return Ok(file_len);
+            break;
         }
         probe_pos += to_read as u64 - 1;
     }
+    Ok(None)
 }
 
+thread_local!(static THREAD_FILE: RefCell<Option<(PathBuf, File)>> = const { RefCell::new(None) });
+
 /// Runs `f` on `path` opened once per thread (reopening it per chunk costs 5-10% at 8 threads).
-/// The calling thread also uses it, so the cached file is replaced when `path` changes.
+/// The calling thread also uses it, so the cached file is replaced when `path` changes, and
+/// dropped at the start of each run in case the file was replaced.
 fn with_thread_file<T>(path: &Path, f: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
-    thread_local!(static FILE: RefCell<Option<(PathBuf, File)>> = const { RefCell::new(None) });
-    FILE.with_borrow_mut(|cached| match cached {
+    THREAD_FILE.with_borrow_mut(|cached| match cached {
         Some((cached_path, file)) if cached_path == path => f(file),
         _ => f(&mut cached.insert((path.to_path_buf(), File::open(path)?)).1),
     })

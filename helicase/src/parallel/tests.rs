@@ -14,10 +14,7 @@ fn count(mut parser: FastxParser<'_, CONFIG>) -> Result<(usize, usize)> {
     Ok((records, len))
 }
 
-fn count_stream(input: &[u8], threads: usize, chunk_len: usize) -> Result<(usize, usize)> {
-    let mut parser =
-        ParallelFastxParser::<CONFIG>::from_reader(Cursor::new(input)).threads(threads);
-    parser.max_chunk_len = chunk_len;
+fn count_parallel(parser: ParallelFastxParser<'_, CONFIG>) -> Result<(usize, usize)> {
     let counts = parser.for_each_with(
         || (0, 0),
         |acc, p| {
@@ -29,6 +26,13 @@ fn count_stream(input: &[u8], threads: usize, chunk_len: usize) -> Result<(usize
     Ok(counts
         .into_iter()
         .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)))
+}
+
+fn count_stream(input: &[u8], threads: usize, chunk_len: usize) -> Result<(usize, usize)> {
+    let mut parser =
+        ParallelFastxParser::<CONFIG>::from_reader(Cursor::new(input)).threads(threads);
+    parser.max_chunk_len = chunk_len;
+    count_parallel(parser)
 }
 
 #[test]
@@ -54,6 +58,35 @@ fn stream_chunks_match_sequential() {
         }
     }
     assert_eq!(count_stream(b"", 2, 100).unwrap(), (0, 0));
+}
+
+#[test]
+fn long_records_split_once() {
+    let path = std::env::temp_dir().join("helicase_long_records_split_once");
+    for gen_records in [FastxGen::fasta, FastxGen::fastq] {
+        let records = |n, len| gen_records(n, len).with_seed(len as u64).generate_bytes();
+        // Most chunks hold no record start, some cuts fall in the short records
+        let lens = [(2, 300_000), (50, 100), (1, 200_000), (3, 100_000)];
+        let mut input: Vec<u8> = lens.iter().flat_map(|&(n, len)| records(n, len)).collect();
+        let wrapped = gen_records(4, 200_000).with_wrap(60).generate_bytes();
+        if input[0] == b'>' {
+            input.extend(wrapped);
+        }
+        let expected = count(FastxParser::from_slice(&input).unwrap()).unwrap();
+        std::fs::write(&path, &input).unwrap();
+        for threads in [1, 3, 8] {
+            for chunks in [2, 7, 64] {
+                let id = format!("{threads} threads, {chunks} chunks");
+                let parser = ParallelFastxParser::<CONFIG>::from_slice(&input);
+                let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
+                assert_eq!(res, expected, "slice, {id}");
+                let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
+                let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
+                assert_eq!(res, expected, "file, {id}");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

@@ -212,7 +212,7 @@ fn test_all_inputs_mega_reads_fasta() {
             "mega_reads_wrapped_fasta",
         ),
     ] {
-        let raw_bytes = generator.clone().generate_bytes();
+        let raw_bytes = generator.generate_bytes();
         test_across_all_inputs(generator, id);
 
         // Also test packed-only config (keep_anchor = false, constant 128KB buffer)

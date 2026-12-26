@@ -154,6 +154,7 @@ where
             let handles: Vec<_> = (0..threads)
                 .map(|worker| {
                     scope.spawn(move || -> Result<State> {
+                        crate::parser::enable_dna_reuse();
                         let mut state = (self.init)(worker);
                         let mut scratch = init_scratch();
                         let mut ticket = worker;

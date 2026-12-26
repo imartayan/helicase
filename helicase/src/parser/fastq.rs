@@ -51,7 +51,7 @@ pub struct FastqParser<'a, const CONFIG: Config, I: InputData<'a>> {
     quality_range: Range<usize>,
     dna_range: Range<usize>,
     record_start: usize,
-    cur_dna_string: Vec<u8>,
+    cur_dna_string: DnaBuffer,
     dna_len: usize,
     pending_error: Option<Error>,
     crlf_len: usize,
@@ -92,8 +92,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastqParser<'a, CONFIG, I> {
             quality_range: 0..0,
             dna_range: 0..0,
             record_start: 0,
-            cur_dna_string: Vec::new(),
-            bitpackers: DnaBitpackers::new(),
+            cur_dna_string: DnaBuffer::default(),
+            bitpackers: DnaBitpackers::default(),
             dna_len: 0,
             pending_error,
             crlf_len: 0,
@@ -169,7 +169,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> HelicaseParser for FastqParser<
         check!(COMPUTE_DNA_STRING, "dna_string is not enabled");
         if Self::MERGE_DNA_STRING {
             let capacity = self.cur_dna_string.capacity();
-            replace(&mut self.cur_dna_string, Vec::with_capacity(capacity))
+            replace(&mut *self.cur_dna_string, Vec::with_capacity(capacity))
         } else {
             self.lexer.input.slice(self.dna_range.clone()).to_vec()
         }

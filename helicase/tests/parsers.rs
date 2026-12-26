@@ -641,3 +641,18 @@ fn test_find_record_start() {
         }
     }
 }
+
+// `FastaParser` and `FastqParser` have no `Drop`, so the borrow of their input ends at their last
+// use. `FastxParser` may hold a boxed parser, its borrow lasts until it is dropped.
+#[test]
+fn input_borrow_ends_after_last_use() {
+    const CONFIG: Config = ParserOptions::default().config();
+    let mut fasta = b">a\nACGT\n".to_vec();
+    let mut parser = parser::FastaParser::<CONFIG, _>::from_slice(&fasta).unwrap();
+    assert!(parser.next().is_some());
+    fasta.push(b'A');
+    let mut fastq = b"@a\nACGT\n+\nIIII\n".to_vec();
+    let mut parser = parser::FastqParser::<CONFIG, _>::from_slice(&fastq).unwrap();
+    assert!(parser.next().is_some());
+    fastq.push(b'A');
+}

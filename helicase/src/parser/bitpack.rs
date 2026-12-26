@@ -17,11 +17,6 @@ pub struct DnaBitpackers {
 
 impl DnaBitpackers {
     #[inline(always)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline(always)]
     pub fn clear<const CONFIG: Config>(&mut self) {
         if flag_is_set(CONFIG, COMPUTE_DNA_PACKED) {
             self.packed.clear();

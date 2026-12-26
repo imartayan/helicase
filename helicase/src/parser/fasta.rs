@@ -71,7 +71,7 @@ pub struct FastaParser<'a, const CONFIG: Config, I: InputData<'a>> {
     retry_stride_after_non_actg: bool,
     stride_backoff: u32,
     stride_attempts_to_skip: u32,
-    cur_dna_string: Vec<u8>,
+    cur_dna_string: DnaBuffer,
     dna_len: usize,
     pending_error: Option<Error>,
     crlf_len: usize,
@@ -114,8 +114,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
             retry_stride_after_non_actg: false,
             stride_backoff: 0,
             stride_attempts_to_skip: 0,
-            cur_dna_string: Vec::new(),
-            bitpackers: DnaBitpackers::new(),
+            cur_dna_string: DnaBuffer::default(),
+            bitpackers: DnaBitpackers::default(),
             dna_len: 0,
             pending_error,
             crlf_len: 0,
@@ -187,7 +187,7 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> HelicaseParser for FastaParser<
             self.lexer.input.slice(self.dna_range.clone()).to_vec()
         } else {
             let capacity = self.cur_dna_string.capacity();
-            replace(&mut self.cur_dna_string, Vec::with_capacity(capacity))
+            replace(&mut *self.cur_dna_string, Vec::with_capacity(capacity))
         }
     }
 

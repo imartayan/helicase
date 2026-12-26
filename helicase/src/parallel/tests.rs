@@ -9,7 +9,12 @@ fn count(mut parser: FastxParser<'_, CONFIG>) -> Result<(usize, usize)> {
     while let Some(event) = parser.next() {
         event?;
         records += 1;
-        len += parser.get_dna_string().len();
+        // Length and byte sum, to catch bases left over from reused buffers
+        len += parser
+            .get_dna_string()
+            .iter()
+            .map(|&b| b as usize + 1)
+            .sum::<usize>();
     }
     Ok((records, len))
 }

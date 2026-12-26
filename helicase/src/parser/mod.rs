@@ -94,6 +94,60 @@ pub enum Event {
     DnaChunk(Range<usize>),
 }
 
+// DNA buffer of dropped parsers, reused by the next parser of a `ParallelFastxParser` worker
+// thread so that long wrapped records do not grow a fresh buffer in every chunk. Disabled on
+// other threads. Reusing the bitpackers too was not faster.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static REUSED_DNA: core::cell::RefCell<Option<Vec<u8>>> = const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn enable_dna_reuse() {
+    REUSED_DNA.with_borrow_mut(|reused| *reused = Some(Vec::new()));
+}
+
+// DNA buffer taken from the reused slot, given back when dropped. The `Drop` is on this field and
+// not on the parsers, so that their input borrow still ends at their last use.
+#[derive(Debug)]
+pub(crate) struct DnaBuffer(Vec<u8>);
+
+impl Default for DnaBuffer {
+    fn default() -> Self {
+        #[cfg(feature = "std")]
+        if let Some(dna) = REUSED_DNA.with_borrow_mut(|reused| reused.as_mut().map(core::mem::take))
+        {
+            return Self(dna);
+        }
+        Self(Vec::new())
+    }
+}
+
+impl Drop for DnaBuffer {
+    fn drop(&mut self) {
+        #[cfg(feature = "std")]
+        REUSED_DNA.with_borrow_mut(|reused| {
+            if let Some(reused) = reused {
+                self.0.clear();
+                *reused = core::mem::take(&mut self.0);
+            }
+        });
+    }
+}
+
+impl core::ops::Deref for DnaBuffer {
+    type Target = Vec<u8>;
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for DnaBuffer {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.0
+    }
+}
+
 // A line starting with `@` is a header if the next line does not start with `@` (quality otherwise).
 // `None` if `line` ends before the first byte of the next line.
 fn is_fastq_header(line: &[u8]) -> Option<bool> {

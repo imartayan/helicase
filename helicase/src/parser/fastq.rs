@@ -175,6 +175,12 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> HelicaseParser for FastqParser<
         }
     }
 
+    #[inline(always)]
+    fn get_header(&self) -> &[u8] {
+        check!(COMPUTE_HEADER, "headers are ignored");
+        self.lexer.input.slice(self.header_range.clone())
+    }
+
     shared_getters!();
 }
 

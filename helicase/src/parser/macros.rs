@@ -13,12 +13,6 @@ macro_rules! check {
 macro_rules! shared_getters {
     () => {
         #[inline(always)]
-        fn get_header(&self) -> &[u8] {
-            check!(COMPUTE_HEADER, "headers are ignored");
-            self.lexer.input.slice(self.header_range.clone())
-        }
-
-        #[inline(always)]
         fn get_header_owned(&mut self) -> Vec<u8> {
             self.get_header().to_vec()
         }
@@ -159,7 +153,8 @@ macro_rules! shared_block_helpers {
                 && !I::RANDOM_ACCESS
                 && self.lexer.input.is_end_of_buffer()
             {
-                self.lexer.input.make_room(self.anchor(line_start));
+                let anchor = self.anchor(line_start);
+                self.lexer.input.make_room(anchor);
             }
         }
 
@@ -171,7 +166,8 @@ macro_rules! shared_block_helpers {
                 && self.pos_in_block + 1 >= self.block.len
                 && self.lexer.input.is_end_of_buffer()
             {
-                self.lexer.input.make_room(self.anchor(line_start));
+                let anchor = self.anchor(line_start);
+                self.lexer.input.make_room(anchor);
             }
         }
 

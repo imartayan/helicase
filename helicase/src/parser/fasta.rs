@@ -77,6 +77,9 @@ pub struct FastaParser<'a, const CONFIG: Config, I: InputData<'a>> {
     crlf_len: usize,
     crlf_detected: bool,
     line_index: LineIndex,
+    // Header copied out of a reader buffer, valid while `header_range` is `header_copy_range`.
+    header_copy: Vec<u8>,
+    header_copy_range: Range<usize>,
     #[cfg(feature = "paraseq")]
     record_index: u64,
     #[cfg(feature = "paraseq")]
@@ -121,6 +124,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
             crlf_len: 0,
             crlf_detected: false,
             line_index: LineIndex::default(),
+            header_copy: Vec::new(),
+            header_copy_range: 0..0,
             #[cfg(feature = "paraseq")]
             record_index: 0,
             #[cfg(feature = "paraseq")]
@@ -191,6 +196,16 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> HelicaseParser for FastaParser<
         }
     }
 
+    #[inline(always)]
+    fn get_header(&self) -> &[u8] {
+        check!(COMPUTE_HEADER, "headers are ignored");
+        if self.header_copy_range == self.header_range {
+            &self.header_copy
+        } else {
+            self.lexer.input.slice(self.header_range.clone())
+        }
+    }
+
     shared_getters!();
 }
 
@@ -198,14 +213,34 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
     shared_block_helpers!();
 
     #[inline(always)]
-    const fn anchor(&self, line_start: usize) -> usize {
-        if flag_is_set(CONFIG, COMPUTE_HEADER) {
-            self.header_range.start
-        } else if self.contiguous_dna {
+    fn anchor(&mut self, line_start: usize) -> usize {
+        self.copy_header();
+        if self.contiguous_dna {
             self.dna_range.start
         } else {
             line_start
         }
+    }
+
+    // Copies the header out of a reader buffer before refilling it in the sequence, so that the
+    // buffer does not keep whole long records.
+    #[inline(always)]
+    fn copy_header(&mut self) {
+        if flag_is_set(CONFIG, COMPUTE_HEADER)
+            && !I::RANDOM_ACCESS
+            && self.header_copy_range != self.header_range
+        {
+            self.copy_header_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_header_slow(&mut self) {
+        self.header_copy.clear();
+        let header = self.lexer.input.slice(self.header_range.clone());
+        self.header_copy.extend_from_slice(header);
+        self.header_copy_range = self.header_range.clone();
     }
 
     #[inline(always)]
@@ -221,7 +256,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
     #[inline(never)]
     fn next_block_starts_with_line_feed(&mut self, line_start: usize) -> bool {
         if !I::RANDOM_ACCESS && self.lexer.input.is_end_of_buffer() {
-            self.lexer.input.make_room(self.anchor(line_start));
+            let anchor = self.anchor(line_start);
+            self.lexer.input.make_room(anchor);
         }
         let next = self.global_pos() + 1;
         let end = self.lexer.input.buffer_offset() + self.lexer.input.buffer().len();
@@ -434,12 +470,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
             let rem = (self.lexer.input.buffer_offset() + self.lexer.input.buffer().len())
                 .saturating_sub(next_line_start);
             if rem < stride_margin.max(65536) {
-                let keep = if flag_is_set(CONFIG, COMPUTE_HEADER) {
-                    self.header_range.start
-                } else {
-                    next_line_start
-                };
-                self.lexer.input.make_room(keep);
+                self.copy_header();
+                self.lexer.input.make_room(next_line_start);
             }
         }
 
@@ -472,12 +504,8 @@ impl<'a, const CONFIG: Config, I: InputData<'a>> FastaParser<'a, CONFIG, I> {
             }
             let prev_end = buf_off + data.len();
             self.lexer.input.seek_block(global_curr / 64);
-            let keep = if flag_is_set(CONFIG, COMPUTE_HEADER) {
-                self.header_range.start
-            } else {
-                global_curr
-            };
-            self.lexer.input.make_room(keep);
+            self.copy_header();
+            self.lexer.input.make_room(global_curr);
             if self.lexer.input.buffer_offset() + self.lexer.input.buffer().len() <= prev_end {
                 break;
             }

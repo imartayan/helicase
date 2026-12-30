@@ -53,7 +53,10 @@ fn stream_chunks_match_sequential() {
             (100, 10),
             (1, 40_000),
         ];
-        let input: Vec<u8> = lens.iter().flat_map(|&(n, len)| records(n, len)).collect();
+        let mut input: Vec<u8> = lens.iter().flat_map(|&(n, len)| records(n, len)).collect();
+        if input[0] == b'>' {
+            input.extend(gen_records(3, 30_000).with_wrap(60).generate_bytes());
+        }
         let expected = count(FastxParser::from_slice(&input).unwrap()).unwrap();
         for threads in [1, 3] {
             for chunk_len in [100, 4096] {
@@ -92,6 +95,31 @@ fn long_records_split_once() {
         }
     }
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn stream_skips_unread_long_records() {
+    let input = [(1, 50_000), (300, 50), (2, 20_000), (100, 10)]
+        .iter()
+        .flat_map(|&(n, len)| FastxGen::fasta(n, len).with_wrap(60).generate_bytes())
+        .collect::<Vec<u8>>();
+    // Workers that do not read their chunk get the same chunks as workers that do
+    let num_chunks = |read: bool| {
+        let mut parser = ParallelFastxParser::<CONFIG>::from_reader(Cursor::new(&input)).threads(3);
+        parser.max_chunk_len = 1000;
+        let calls = parser.for_each_with(
+            || 0,
+            |calls, p| {
+                *calls += 1;
+                if read {
+                    count(p)?;
+                }
+                Ok(())
+            },
+        );
+        calls.unwrap().into_iter().sum::<usize>()
+    };
+    assert_eq!(num_chunks(false), num_chunks(true));
 }
 
 #[test]

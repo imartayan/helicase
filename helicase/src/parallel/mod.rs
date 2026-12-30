@@ -21,6 +21,9 @@ use std::sync::{Mutex, OnceLock};
 /// Target bytes per chunk when a compressed stream is decompressed by a single thread
 const STREAM_CHUNK_LEN: usize = 4 << 20;
 
+/// A record longer than a stream chunk is sent to its worker in pieces of a chunk divided by this
+const PIECES_PER_CHUNK: usize = 16;
+
 /// Maximum bytes per chunk in [`ParallelFastxParser::process_parallel`], where a chunk is a batch
 #[cfg(feature = "paraseq")]
 const PARASEQ_MAX_CHUNK_LEN: usize = 16 << 20;
@@ -172,14 +175,6 @@ where
         })
     }
 
-    fn run_workers(
-        &self,
-        threads: usize,
-        work: impl Fn(&mut T, usize) -> Option<Result<()>> + Sync,
-    ) -> Result<Vec<State>> {
-        self.run_workers_with(threads, || (), |state, (), ticket| work(state, ticket))
-    }
-
     /// Parses `num_chunks` chunks delimited by `split`, an empty chunk gives an empty parser.
     /// `split(i)` is the first record start between cuts `i` and `i + 1`, if any, so that each
     /// byte is scanned once when records are longer than chunks. Each worker thread owns a
@@ -238,18 +233,29 @@ where
         &self,
         threads: usize,
         max_chunk_len: usize,
-        produce: impl FnOnce(usize, Receiver<Vec<u8>>, SyncSender<(usize, Vec<u8>)>) -> Result<()>
-        + Send,
+        produce: impl FnOnce(Splitter) -> Result<()> + Send,
     ) -> Result<Vec<State>> {
         let chunk_len = STREAM_CHUNK_LEN.min(max_chunk_len);
         let (chunk_sender, chunks) = sync_channel(threads);
         let (free_sender, free) = channel();
         let chunks = Mutex::new(chunks);
         // Dropped when the workers are done, which stops the producer thread
-        let work = move |state: &mut T, _| {
-            let (ticket, mut chunk): (usize, Vec<u8>) = chunks.lock().unwrap().recv().ok()?;
-            let res =
-                FastxParser::from_slice(&chunk).and_then(|p| (self.process)(state, ticket, p));
+        let work = move |state: &mut T, reader_buf: &mut Vec<u8>, _| {
+            let (ticket, mut chunk, pieces): StreamChunk = chunks.lock().unwrap().recv().ok()?;
+            let res = if pieces.is_some() {
+                let mut reader = PieceReader {
+                    piece: core::mem::take(&mut chunk),
+                    pos: 0,
+                    pieces,
+                    free: &free_sender,
+                };
+                let res = FastxParser::from_raw_reader_with_buf(&mut reader, reader_buf)
+                    .and_then(|p| (self.process)(state, ticket, p));
+                chunk = reader.piece;
+                res
+            } else {
+                FastxParser::from_slice(&chunk).and_then(|p| (self.process)(state, ticket, p))
+            };
             let was_small = chunk.len() <= 2 * chunk_len;
             chunk.clear();
             if was_small {
@@ -259,8 +265,9 @@ where
             Some(res)
         };
         std::thread::scope(|scope| {
-            let sent = scope.spawn(move || produce(chunk_len, free, chunk_sender));
-            let res = self.run_workers(threads, work);
+            let sent =
+                scope.spawn(move || produce(Splitter::new(chunk_len, threads, free, chunk_sender)));
+            let res = self.run_workers_with(threads, Vec::new, work);
             sent.join().unwrap()?;
             res
         })
@@ -272,8 +279,8 @@ where
         threads: usize,
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
-        self.run_produced(threads, max_chunk_len, move |chunk_len, free, chunks| {
-            send_chunks(reader, chunk_len, free, chunks)
+        self.run_produced(threads, max_chunk_len, move |splitter| {
+            send_chunks(reader, splitter)
         })
     }
 
@@ -284,8 +291,8 @@ where
         threads: usize,
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
-        self.run_produced(threads, max_chunk_len, move |chunk_len, free, chunks| {
-            send_gzip(source, threads, chunk_len, free, chunks)
+        self.run_produced(threads, max_chunk_len, move |splitter| {
+            send_gzip(source, threads, splitter)
         })
     }
 
@@ -480,99 +487,142 @@ where
     }
 }
 
-/// Sends the content of `reader` in chunks of `chunk_len` bytes or more, cut before a record start.
-/// Buffers are reused from `free`, and stops when `chunks` is closed.
-fn send_chunks(
-    mut reader: impl Read,
-    chunk_len: usize,
-    free: Receiver<Vec<u8>>,
-    chunks: SyncSender<(usize, Vec<u8>)>,
-) -> Result<()> {
-    let mut carry = Vec::new();
-    let mut ticket = 0;
+/// Sends the content of `reader` in chunks cut before a record start, see [`Splitter`].
+fn send_chunks(mut reader: impl Read, mut splitter: Splitter) -> Result<()> {
     loop {
-        let mut buf = free.try_recv().unwrap_or_default();
-        buf.append(&mut carry);
-        let from = buf.len() + chunk_len;
-        let mut search_from = from;
-        // Read ahead to find the next record start, doubling for long records
-        let mut slack = chunk_len.div_ceil(16);
-        let (cut, eof) = loop {
-            let missing = from + slack - buf.len();
-            if (&mut reader).take(missing as u64).read_to_end(&mut buf)? < missing {
-                break (buf.len(), true);
-            }
-            let format = Format::try_from_byte(buf[0])?;
-            if let Some(cut) = format.find_record_start(&buf, search_from) {
-                break (cut, false);
-            }
-            if format == Format::Fasta {
-                search_from = buf.len();
-            }
-            slack *= 2;
-        };
-        carry.extend_from_slice(&buf[cut..]);
-        buf.truncate(cut);
-        if buf.is_empty() || chunks.send((ticket, buf)).is_err() || eof {
+        let missing = splitter.target.saturating_sub(splitter.buf.len());
+        if (&mut reader)
+            .take(missing as u64)
+            .read_to_end(&mut splitter.buf)?
+            < missing
+        {
+            splitter.finish();
             return Ok(());
         }
-        ticket += 1;
+        if !splitter.split()? {
+            return Ok(());
+        }
     }
 }
 
-/// Receives pushed bytes (e.g. from `rapidgzip-core`) and sends record-aligned chunks of
-/// `chunk_len` bytes or more, reusing buffers from `free`.
-#[cfg(feature = "rapidgzip")]
-struct ChunkWriter {
+/// A chunk in stream order, with the pieces of its last record if that record is streamed.
+type StreamChunk = (usize, Vec<u8>, Option<Receiver<Vec<u8>>>);
+
+/// Cuts a stream into chunks of `chunk_len` bytes or more, before a record start. A FASTA record
+/// longer than that is sent to the worker of its chunk in pieces of `chunk_len / 16` bytes,
+/// instead of being copied into one growing chunk.
+struct Splitter {
     chunk_len: usize,
-    slack: usize,
+    format: Option<Format>,
+    // A cut is searched from `search_from` once `buf` holds `target` bytes
+    target: usize,
     search_from: usize,
-    free: Receiver<Vec<u8>>,
-    chunks: SyncSender<(usize, Vec<u8>)>,
     buf: Vec<u8>,
     ticket: usize,
+    // Sender of the pieces of the streamed record, `Some(None)` if its worker stopped reading
+    stream: Option<Option<SyncSender<Vec<u8>>>>,
+    // A streamed record can run ahead of its worker by as much as the chunk queue holds
+    pieces_ahead: usize,
+    free: Receiver<Vec<u8>>,
+    chunks: SyncSender<StreamChunk>,
+    #[cfg(feature = "rapidgzip")]
     stop: Option<Result<()>>,
 }
 
+impl Splitter {
+    const fn new(
+        chunk_len: usize,
+        threads: usize,
+        free: Receiver<Vec<u8>>,
+        chunks: SyncSender<StreamChunk>,
+    ) -> Self {
+        Self {
+            chunk_len,
+            format: None,
+            target: chunk_len + chunk_len.div_ceil(PIECES_PER_CHUNK),
+            search_from: chunk_len,
+            buf: Vec::new(),
+            ticket: 0,
+            stream: None,
+            pieces_ahead: PIECES_PER_CHUNK * threads,
+            free,
+            chunks,
+            #[cfg(feature = "rapidgzip")]
+            stop: None,
+        }
+    }
+
+    /// Sends what `buf` holds up to the next record start, or a piece of a long FASTA record.
+    /// Returns `false` once the workers are gone.
+    fn split(&mut self) -> Result<bool> {
+        let format = match self.format {
+            Some(format) => format,
+            None => *self.format.insert(Format::try_from_byte(self.buf[0])?),
+        };
+        let piece_len = self.chunk_len.div_ceil(PIECES_PER_CHUNK);
+        if let Some(cut) = format.find_record_start(&self.buf, self.search_from) {
+            let mut next = self.free.try_recv().unwrap_or_default();
+            next.extend_from_slice(&self.buf[cut..]);
+            self.buf.truncate(cut);
+            let sent = self.send(next, false);
+            (self.target, self.search_from) = (self.chunk_len + piece_len, self.chunk_len);
+            Ok(sent)
+        } else if format == Format::Fasta {
+            // The last byte is kept to check if the next piece starts a record
+            let mut next = self.free.try_recv().unwrap_or_default();
+            next.push(self.buf.pop().unwrap());
+            (self.target, self.search_from) = (1 + piece_len, 1);
+            Ok(self.send(next, true))
+        } else {
+            self.target = self.chunk_len + (self.buf.len() - self.chunk_len) * 2;
+            Ok(true)
+        }
+    }
+
+    /// Replaces `buf` with `next` and sends it, as a chunk or as a piece of the streamed record.
+    fn send(&mut self, next: Vec<u8>, keep_streaming: bool) -> bool {
+        let data = core::mem::replace(&mut self.buf, next);
+        if let Some(stream) = &mut self.stream {
+            if stream.as_ref().is_some_and(|s| s.send(data).is_err()) {
+                *stream = None;
+            }
+            if !keep_streaming {
+                self.stream = None;
+            }
+            return true;
+        }
+        let pieces = keep_streaming.then(|| {
+            let (sender, pieces) = sync_channel(self.pieces_ahead);
+            self.stream = Some(Some(sender));
+            pieces
+        });
+        self.ticket += 1;
+        self.chunks.send((self.ticket - 1, data, pieces)).is_ok()
+    }
+
+    fn finish(&mut self) {
+        if !self.buf.is_empty() || self.stream.is_some() {
+            self.send(Vec::new(), false);
+        }
+    }
+}
+
 #[cfg(feature = "rapidgzip")]
-impl Write for ChunkWriter {
+impl Write for Splitter {
     fn write(&mut self, mut data: &[u8]) -> io::Result<usize> {
         let written = data.len();
         while !data.is_empty() {
-            if self.buf.capacity() == 0 {
-                self.buf = self.free.try_recv().unwrap_or_default();
-            }
-            let target = self.chunk_len + self.slack;
-            let take = target.saturating_sub(self.buf.len()).min(data.len());
+            let take = self.target.saturating_sub(self.buf.len()).min(data.len());
             self.buf.extend_from_slice(&data[..take]);
             data = &data[take..];
-            if self.buf.len() < target {
-                break;
-            }
-            let format = match Format::try_from_byte(self.buf[0]) {
-                Ok(format) => format,
-                Err(err) => {
-                    self.stop = Some(Err(err));
-                    return Err(io::Error::other(""));
+            if self.buf.len() >= self.target {
+                match self.split() {
+                    Ok(true) => {}
+                    stop => {
+                        self.stop = Some(stop.map(|_| ()));
+                        return Err(io::Error::other(""));
+                    }
                 }
-            };
-            if let Some(cut) = format.find_record_start(&self.buf, self.search_from) {
-                let mut next = self.free.try_recv().unwrap_or_default();
-                next.extend_from_slice(&self.buf[cut..]);
-                self.buf.truncate(cut);
-                let chunk = core::mem::replace(&mut self.buf, next);
-                if self.chunks.send((self.ticket, chunk)).is_err() {
-                    self.stop = Some(Ok(()));
-                    return Err(io::Error::other(""));
-                }
-                self.ticket += 1;
-                self.slack = self.chunk_len.div_ceil(16);
-                self.search_from = self.chunk_len;
-            } else {
-                if format == Format::Fasta {
-                    self.search_from = self.buf.len();
-                }
-                self.slack = (self.buf.len() - self.chunk_len) * 2;
             }
         }
         Ok(written)
@@ -583,33 +633,45 @@ impl Write for ChunkWriter {
     }
 }
 
+/// Reads a chunk, then the pieces of its streamed record until the splitter closes the stream.
+struct PieceReader<'a> {
+    piece: Vec<u8>,
+    pos: usize,
+    pieces: Option<Receiver<Vec<u8>>>,
+    free: &'a std::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl Read for PieceReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos == self.piece.len() {
+            let Some(next) = self.pieces.as_ref().and_then(|p| p.recv().ok()) else {
+                return Ok(0);
+            };
+            let mut used = core::mem::replace(&mut self.piece, next);
+            used.clear();
+            let _ = self.free.send(used);
+            self.pos = 0;
+        }
+        let n = (self.piece.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.piece[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
 #[cfg(feature = "rapidgzip")]
 fn send_gzip(
     source: &(impl rapidgzip_core::ReadAt + ?Sized),
     threads: usize,
-    chunk_len: usize,
-    free: Receiver<Vec<u8>>,
-    chunks: SyncSender<(usize, Vec<u8>)>,
+    mut writer: Splitter,
 ) -> Result<()> {
     let decoder = rapidgzip_core::Decoder::builder()
         .decoder_threads(threads)
         .build()
         .map_err(|e| Error::decompression(e.to_string()))?;
-    let mut writer = ChunkWriter {
-        chunk_len,
-        slack: chunk_len.div_ceil(16),
-        search_from: chunk_len,
-        free,
-        chunks,
-        buf: Vec::new(),
-        ticket: 0,
-        stop: None,
-    };
     match decoder.decode(source, &mut writer) {
         Ok(_) => {
-            if !writer.buf.is_empty() {
-                let _ = writer.chunks.send((writer.ticket, writer.buf));
-            }
+            writer.finish();
             Ok(())
         }
         Err(err) => {

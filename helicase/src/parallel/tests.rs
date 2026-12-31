@@ -88,9 +88,18 @@ fn long_records_split_once() {
                 let parser = ParallelFastxParser::<CONFIG>::from_slice(&input);
                 let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
                 assert_eq!(res, expected, "slice, {id}");
-                let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
-                let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
-                assert_eq!(res, expected, "file, {id}");
+                for bypass in [false, true] {
+                    let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
+                    let parser = parser
+                        .threads(threads)
+                        .chunks(chunks)
+                        .bypass_page_cache(bypass);
+                    assert_eq!(
+                        count_parallel(parser).unwrap(),
+                        expected,
+                        "file {bypass}, {id}"
+                    );
+                }
             }
         }
     }
@@ -176,6 +185,14 @@ fn gzip_chunks_match_sequential() {
                 assert_eq!(res, expected, "{threads} threads, chunks of {chunk_len}");
             }
         }
+        let path = std::env::temp_dir().join("helicase_gzip_chunks_match_sequential.gz");
+        std::fs::write(&path, &gz).unwrap();
+        for threads in [1, 3] {
+            let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
+            let res = count_parallel(parser.threads(threads).bypass_page_cache(true)).unwrap();
+            assert_eq!(res, expected, "file, {threads} threads");
+        }
+        let _ = std::fs::remove_file(path);
     }
     let empty_gz = gz_compress(b"");
     let counts = ParallelFastxParser::<CONFIG>::from_slice(&empty_gz)
@@ -225,7 +242,7 @@ fn thread_file_follows_path() {
     std::fs::write(&b, b"b").unwrap();
     for (path, expected) in [(&a, b'a'), (&b, b'b'), (&a, b'a')] {
         let mut byte = [0];
-        with_thread_file(path, |file| {
+        with_thread_file(path, false, |file| {
             file.seek(SeekFrom::Start(0))?;
             Ok(file.read_exact(&mut byte)?)
         })
@@ -234,4 +251,30 @@ fn thread_file_follows_path() {
     }
     let _ = std::fs::remove_file(a);
     let _ = std::fs::remove_file(b);
+}
+
+#[test]
+#[cfg(unix)]
+fn direct_reads_match_file() {
+    let path = std::env::temp_dir().join("helicase_direct_reads");
+    let data: Vec<u8> = (0..2 * DIRECT_READ_LEN + 777)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    std::fs::write(&path, &data).unwrap();
+    let file = open_file(&path, true).unwrap();
+    for pos in [
+        0,
+        1,
+        DIRECT_ALIGN - 1,
+        DIRECT_ALIGN + 3,
+        DIRECT_READ_LEN - 5,
+        data.len() - 10,
+    ] {
+        let mut read = Vec::new();
+        FileReader::new(&file, pos as u64, true)
+            .read_to_end(&mut read)
+            .unwrap();
+        assert!(read == data[pos..], "pos {pos}");
+    }
+    let _ = std::fs::remove_file(path);
 }

@@ -26,6 +26,9 @@ rapidgzip-core = { version = "0.3.2", default-features = false, features = ["sir
 sirocco = { version = "0.4", default-features = false, optional = true }
 zefiro = { version = "1.1", default-features = false, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", default-features = false }
+
 [dev-dependencies]
 fastx-gen = { path = "../fastx-gen" }
 flate2 = { version = "1.1", features = ["zlib-rs"] }

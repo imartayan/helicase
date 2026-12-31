@@ -1,6 +1,6 @@
 //! Parallel decompression of independent compressed frames (BGZF blocks, zstd frames).
 
-use super::{FramesSource, Job, with_thread_file};
+use super::{FileReader, FramesSource, Job, with_thread_file};
 use crate::config::*;
 use crate::parser::*;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -99,11 +99,23 @@ fn parse_bgzf_frame(h: &[u8], comp_offset: usize) -> Option<Frame> {
     })
 }
 
-// Appends up to `len` bytes of the file from `offset` to `buf`.
-fn read_at(path: &Path, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
-    with_thread_file(path, |file| {
+// Appends up to `len` bytes of the file from `offset` to `buf`, see [`FileReader`]. In reads as large
+// as possible, `read_to_end` would start from 8 KiB reads.
+fn read_at(path: &Path, bypass: bool, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
+    with_thread_file(path, bypass, |file| {
         file.seek(SeekFrom::Start(offset as u64))?;
-        file.take(len as u64).read_to_end(buf)?;
+        let (start, mut filled) = (buf.len(), 0);
+        buf.resize(start + len, 0);
+        let mut file = FileReader::new(file, offset as u64, bypass);
+        while filled < len {
+            match file.read(&mut buf[start + filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        buf.truncate(start + filled);
         Ok(())
     })
 }
@@ -119,11 +131,12 @@ pub(super) fn bgzf_input_len(source: FramesSource<'_>) -> Result<Option<usize>> 
             let tail = &slice[slice.len().saturating_sub(MAX_BGZF_BLOCK_LEN)..];
             Ok(ends_with_block(tail).then_some(slice.len()))
         }
-        FramesSource::File(path) => {
-            let len = with_thread_file(path, |file| Ok(file.metadata()?.len() as usize))?;
+        FramesSource::File(path, _) => {
+            let len = with_thread_file(path, false, |file| Ok(file.metadata()?.len() as usize))?;
             let mut tail = Vec::new();
             read_at(
                 path,
+                false,
                 &mut tail,
                 len.saturating_sub(MAX_BGZF_BLOCK_LEN),
                 MAX_BGZF_BLOCK_LEN,
@@ -157,7 +170,7 @@ impl<'a> BgzfBlocks<'a> {
 
     // Makes the window hold at least `len` bytes from `pos`, unless the file ends first.
     fn fill(&mut self, pos: usize, len: usize) -> Result<()> {
-        let FramesSource::File(path) = self.source else {
+        let FramesSource::File(path, bypass) = self.source else {
             return Ok(());
         };
         let window_end = self.window_start + self.window.len();
@@ -171,13 +184,19 @@ impl<'a> BgzfBlocks<'a> {
         }
         self.window_start = pos;
         let kept = self.window.len();
-        read_at(path, &mut self.window, pos + kept, WINDOW_LEN - kept)
+        read_at(
+            path,
+            bypass,
+            &mut self.window,
+            pos + kept,
+            WINDOW_LEN - kept,
+        )
     }
 
     fn bytes_from(&self, pos: usize) -> &[u8] {
         match self.source {
             FramesSource::Slice(slice) => &slice[pos..],
-            FramesSource::File(_) => &self.window[pos - self.window_start..],
+            FramesSource::File(..) => &self.window[pos - self.window_start..],
         }
     }
 }
@@ -342,9 +361,15 @@ impl FrameSource for ZstdFrames<'_> {
         let range = frame.comp_offset..frame.comp_offset + frame.comp_len;
         let bytes = match self.source {
             FramesSource::Slice(slice) => &slice[range],
-            FramesSource::File(path) => {
+            FramesSource::File(path, bypass) => {
                 self.buf.clear();
-                read_at(path, &mut self.buf, frame.comp_offset, frame.comp_len)?;
+                read_at(
+                    path,
+                    bypass,
+                    &mut self.buf,
+                    frame.comp_offset,
+                    frame.comp_len,
+                )?;
                 &self.buf
             }
         };

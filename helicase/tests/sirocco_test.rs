@@ -379,14 +379,18 @@ mod tests {
                             .chunks(chunks),
                     );
                     assert_eq!(count, records, "chunks={chunks} slice");
-                    for mmap in [false, true] {
+                    for (mmap, bypass) in [(false, false), (true, false), (false, true)] {
                         let parser = if mmap {
                             ParallelFastxParser::<CONFIG>::from_file_mmap(&path)
                         } else {
                             ParallelFastxParser::<CONFIG>::from_file(&path)
                         };
-                        let count = count_records(parser.unwrap().threads(4).chunks(chunks));
-                        assert_eq!(count, records, "chunks={chunks} mmap={mmap}");
+                        let parser = parser.unwrap().threads(4).chunks(chunks);
+                        let count = count_records(parser.bypass_page_cache(bypass));
+                        assert_eq!(
+                            count, records,
+                            "chunks={chunks} mmap={mmap} bypass={bypass}"
+                        );
                     }
                 }
             }

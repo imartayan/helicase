@@ -7,6 +7,7 @@
 - Speed up `ParallelFastxParser` on long records: each chunk window is scanned once for a record start, and worker threads reuse their DNA buffer across chunks.
 - Speed up FASTA parsing with headers on long records from files and readers, which no longer keeps the whole record in memory (+40%, half the memory).
 - `ParallelFastxParser` streams FASTA records longer than a chunk to one worker on plain gzip, single-frame zstd and `from_reader` inputs (up to +55% on chromosome-scale records, 2-5× less memory).
+- Add `ParallelFastxParser::bypass_page_cache` to read `from_file` inputs with `O_DIRECT` on Linux (#7): nothing is left in the page cache, which helps jobs whose memory limit counts it (Slurm memory cgroups), and cold reads from fast NVMe are 1.7-2.2× faster. Off by default, since a file already in the page cache is read from disk again (3-15× slower).
 - Fix `ParallelFastxParser::from_file` reading a stale file when a BGZF or multi-frame zstd file was replaced between runs.
 
 ## 1.4.0

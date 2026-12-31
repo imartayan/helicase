@@ -24,6 +24,12 @@ const STREAM_CHUNK_LEN: usize = 4 << 20;
 /// A record longer than a stream chunk is sent to its worker in pieces of a chunk divided by this
 const PIECES_PER_CHUNK: usize = 16;
 
+/// Alignment of the offsets, lengths and buffers of reads bypassing the page cache (`O_DIRECT`)
+#[cfg(unix)]
+const DIRECT_ALIGN: usize = 4096;
+/// Bytes read at most per read bypassing the page cache, and per read of a stream bypassing it
+const DIRECT_READ_LEN: usize = 4 << 20;
+
 /// Maximum bytes per chunk in [`ParallelFastxParser::process_parallel`], where a chunk is a batch
 #[cfg(feature = "paraseq")]
 const PARASEQ_MAX_CHUNK_LEN: usize = 16 << 20;
@@ -37,11 +43,11 @@ struct Job<const CONFIG: Config, Init, Process, Finish> {
     finish: Finish,
 }
 
-/// Where the compressed frames of a file are read from.
+/// Where the compressed frames of a file are read from, and if the page cache is bypassed.
 #[derive(Clone, Copy)]
 enum FramesSource<'a> {
     Slice(&'a [u8]),
-    File(&'a Path),
+    File(&'a Path, bool),
 }
 
 /// Coordinates worker threads so `on_batch_complete` runs in stream order.
@@ -119,8 +125,12 @@ where
     Finish: Fn(T) -> Result<State> + Sync,
 {
     fn run(&self, parser: ParallelFastxParser<'_, CONFIG>) -> Result<Vec<State>> {
-        let (threads, chunks, max_chunk_len) =
-            (parser.threads, parser.chunks, parser.max_chunk_len);
+        let (threads, chunks, max_chunk_len, bypass) = (
+            parser.threads,
+            parser.chunks,
+            parser.max_chunk_len,
+            parser.bypass_page_cache,
+        );
         THREAD_FILE.with_borrow_mut(|cached| *cached = None);
         match parser.source {
             ParallelSource::Slice(slice) => self.run_bytes(slice, threads, chunks, max_chunk_len),
@@ -128,7 +138,9 @@ where
                 let mmap = unsafe { memmap2::Mmap::map(&File::open(&path)?)? };
                 self.run_bytes(&mmap, threads, chunks, max_chunk_len)
             }
-            ParallelSource::File(path) => self.run_file(&path, threads, chunks, max_chunk_len),
+            ParallelSource::File(path) => {
+                self.run_file(&path, bypass, threads, chunks, max_chunk_len)
+            }
             ParallelSource::Reader(reader) => {
                 self.run_stream(decompress(reader, threads)?, threads, max_chunk_len)
             }
@@ -381,9 +393,10 @@ where
                         FramesSource::Slice(slice) => {
                             return self.run_gzip(slice, threads, max_chunk_len);
                         }
-                        FramesSource::File(path) => {
-                            let file = File::open(path)?;
+                        FramesSource::File(path, bypass) => {
+                            let file = open_file(path, bypass)?;
                             if file.metadata()?.file_type().is_file() {
+                                let file = FileReader::new(file, 0, bypass);
                                 return self.run_gzip(&file, threads, max_chunk_len);
                             }
                         }
@@ -395,7 +408,7 @@ where
                         FramesSource::Slice(slice) => {
                             frames::index_zstd_frames(&mut std::io::Cursor::new(slice))
                         }
-                        FramesSource::File(path) => {
+                        FramesSource::File(path, _) => {
                             frames::index_zstd_frames(&mut File::open(path)?)
                         }
                     };
@@ -418,12 +431,12 @@ where
         if threads == 1 {
             return self.run_single(match source {
                 FramesSource::Slice(slice) => FastxParser::from_reader(std::io::Cursor::new(slice)),
-                FramesSource::File(path) => FastxParser::from_file(path),
+                FramesSource::File(path, bypass) => open_single(path, bypass),
             });
         }
         let reader: Box<dyn Read + Send + '_> = match source {
             FramesSource::Slice(slice) => Box::new(std::io::Cursor::new(slice)),
-            FramesSource::File(path) => Box::new(File::open(path)?),
+            FramesSource::File(path, bypass) => open_stream(path, bypass)?,
         };
         self.run_stream(decompress(reader, threads)?, threads, max_chunk_len)
     }
@@ -431,13 +444,14 @@ where
     fn run_file(
         &self,
         path: &Path,
+        bypass: bool,
         threads: usize,
         custom_chunks: Option<usize>,
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
         if let Some(format) = CompressionFormat::from_path(path)? {
             return self.run_compressed(
-                FramesSource::File(path),
+                FramesSource::File(path, bypass),
                 format,
                 threads,
                 custom_chunks,
@@ -448,7 +462,7 @@ where
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if (threads == 1 && file_len <= max_chunk_len as u64) || file_len < 32 * 1024 {
-            return self.run_single(FastxParser::from_file(path));
+            return self.run_single(open_single(path, bypass));
         }
         let mut first_byte = [0u8; 1];
         file.read_exact(&mut first_byte)?;
@@ -470,16 +484,17 @@ where
                 } else {
                     file_len
                 };
-                with_thread_file(path, |f| {
-                    probe_file_record_start(f, pos, window_end, file_len, format, probe_buf)
+                with_thread_file(path, bypass, |f| {
+                    let reader = FileReader::new(f, pos, bypass);
+                    probe_file_record_start(reader, pos, window_end, file_len, format, probe_buf)
                 })
                 .unwrap_or(Some(pos))
             },
             |state, (_, reader_buf), ticket, start, end| {
-                with_thread_file(path, |file| {
+                with_thread_file(path, bypass, |file| {
                     file.seek(SeekFrom::Start(start))?;
-                    let parser =
-                        FastxParser::from_raw_reader_with_buf(file.take(end - start), reader_buf)?;
+                    let file = FileReader::new(file, start, bypass).take(end - start);
+                    let parser = FastxParser::from_raw_reader_with_buf(file, reader_buf)?;
                     (self.process)(state, ticket, parser)
                 })
             },
@@ -690,7 +705,7 @@ fn send_gzip(
 
 /// Probes a file for the first record start in `approx_pos..window_end`, if any.
 fn probe_file_record_start(
-    file: &mut File,
+    mut file: FileReader<&mut File>,
     approx_pos: u64,
     window_end: u64,
     file_len: u64,
@@ -705,7 +720,7 @@ fn probe_file_record_start(
     }
     let mut probe_pos = approx_pos.saturating_sub(1);
     while probe_pos + 1 < window_end {
-        file.seek(SeekFrom::Start(probe_pos))?;
+        file.seek_to(probe_pos)?;
         let to_read = ((file_len - probe_pos) as usize).min(buf.len());
         if to_read == 0 {
             break;
@@ -724,15 +739,142 @@ fn probe_file_record_start(
     Ok(None)
 }
 
-thread_local!(static THREAD_FILE: RefCell<Option<(PathBuf, File)>> = const { RefCell::new(None) });
+thread_local! {
+    static THREAD_FILE: RefCell<Option<(PathBuf, bool, File)>> = const { RefCell::new(None) };
+    #[cfg(unix)]
+    static DIRECT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Runs `f` on `path` opened once per thread (reopening it per chunk costs 5-10% at 8 threads).
 /// The calling thread also uses it, so the cached file is replaced when `path` changes, and
 /// dropped at the start of each run in case the file was replaced.
-fn with_thread_file<T>(path: &Path, f: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
+fn with_thread_file<T>(
+    path: &Path,
+    bypass: bool,
+    f: impl FnOnce(&mut File) -> Result<T>,
+) -> Result<T> {
     THREAD_FILE.with_borrow_mut(|cached| match cached {
-        Some((cached_path, file)) if cached_path == path => f(file),
-        _ => f(&mut cached.insert((path.to_path_buf(), File::open(path)?)).1),
+        Some((cached_path, cached_bypass, file))
+            if cached_path == path && *cached_bypass == bypass =>
+        {
+            f(file)
+        }
+        _ => f(&mut cached
+            .insert((path.to_path_buf(), bypass, open_file(path, bypass)?))
+            .2),
+    })
+}
+
+/// Opens `path`, with `O_DIRECT` to bypass the page cache if `bypass` on Linux, unless the file
+/// system does not support it.
+fn open_file(path: &Path, bypass: bool) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    if bypass {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        // SAFETY: only sets a flag of an open file descriptor, a failure keeps the page cache
+        unsafe {
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                libc::fcntl(fd, libc::F_GETFL) | libc::O_DIRECT,
+            )
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = bypass;
+    Ok(file)
+}
+
+/// Opens `path` to read it in order, in reads of [`DIRECT_READ_LEN`] if it bypasses the page cache
+/// since the kernel then reads nothing ahead.
+fn open_stream(path: &Path, bypass: bool) -> std::io::Result<Box<dyn Read + Send>> {
+    let file = FileReader::new(open_file(path, bypass)?, 0, bypass);
+    Ok(if bypass {
+        Box::new(std::io::BufReader::with_capacity(DIRECT_READ_LEN, file))
+    } else {
+        Box::new(file)
+    })
+}
+
+/// Opens `path` for a single parser, through [`open_stream`] if it bypasses the page cache.
+fn open_single<'a, const CONFIG: Config>(
+    path: &Path,
+    bypass: bool,
+) -> Result<FastxParser<'a, CONFIG>> {
+    if bypass {
+        FastxParser::from_reader(open_stream(path, true)?)
+    } else {
+        FastxParser::from_file(path)
+    }
+}
+
+/// Reads a file from `pos` (where it was sought to), see [`read_direct_at`] if `bypass`.
+struct FileReader<F> {
+    file: F,
+    pos: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    bypass: bool,
+}
+
+impl<F> FileReader<F> {
+    const fn new(file: F, pos: u64, bypass: bool) -> Self {
+        Self { file, pos, bypass }
+    }
+}
+
+impl FileReader<&mut File> {
+    fn seek_to(&mut self, pos: u64) -> std::io::Result<()> {
+        self.pos = self.file.seek(SeekFrom::Start(pos))?;
+        Ok(())
+    }
+}
+
+impl<F: core::borrow::Borrow<File>> Read for FileReader<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        if self.bypass {
+            let len = read_direct_at(self.file.borrow(), self.pos, buf)?;
+            self.pos += len as u64;
+            return Ok(len);
+        }
+        self.file.borrow().read(buf)
+    }
+}
+
+#[cfg(feature = "rapidgzip")]
+impl rapidgzip_core::ReadAt for FileReader<File> {
+    fn len(&self) -> io::Result<u64> {
+        rapidgzip_core::ReadAt::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        if self.bypass {
+            return read_direct_at(&self.file, offset, buf);
+        }
+        rapidgzip_core::ReadAt::read_at(&self.file, offset, buf)
+    }
+}
+
+/// Reads `file` from `pos` into `buf` with an aligned read into a buffer of the thread, as `O_DIRECT`
+/// requires, then copies the bytes asked for (at most [`DIRECT_READ_LEN`] minus the alignment).
+#[cfg(unix)]
+fn read_direct_at(file: &File, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    DIRECT_BUF.with_borrow_mut(|direct_buf| {
+        let skip = pos as usize % DIRECT_ALIGN;
+        let len = (skip + buf.len())
+            .next_multiple_of(DIRECT_ALIGN)
+            .min(DIRECT_READ_LEN);
+        if direct_buf.len() < len + DIRECT_ALIGN {
+            direct_buf.resize(len + DIRECT_ALIGN, 0);
+        }
+        let offset = direct_buf.as_ptr().align_offset(DIRECT_ALIGN);
+        let aligned = &mut direct_buf[offset..offset + len];
+        let read = std::os::unix::fs::FileExt::read_at(file, aligned, pos - skip as u64)?;
+        let copied = read.saturating_sub(skip).min(buf.len());
+        buf[..copied].copy_from_slice(&aligned[skip..skip + copied]);
+        Ok(copied)
     })
 }
 
@@ -807,6 +949,7 @@ pub struct ParallelFastxParser<'a, const CONFIG: Config> {
     threads: usize,
     chunks: Option<usize>,
     max_chunk_len: usize,
+    bypass_page_cache: bool,
 }
 
 impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
@@ -816,6 +959,7 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             chunks: None,
             max_chunk_len: usize::MAX,
+            bypass_page_cache: false,
         }
     }
 
@@ -880,6 +1024,19 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
     #[inline]
     pub fn chunks(mut self, num_chunks: usize) -> Self {
         self.chunks = Some(num_chunks.max(1));
+        self
+    }
+
+    /// Reads a [`from_file`](Self::from_file) input without the page cache, with `O_DIRECT`
+    /// (Linux only, ignored elsewhere, on other inputs, and on file systems without direct I/O).
+    ///
+    /// Useful when the page cache counts against a memory limit, as in a Slurm job with a memory
+    /// cgroup: reading files larger than the limit then stalls on memory reclaim. Also faster on
+    /// files not yet in the page cache when the disk outpaces it (fast NVMe), and uses less CPU.
+    /// Off by default, since a file already in the page cache is then read from disk again.
+    #[inline]
+    pub const fn bypass_page_cache(mut self, bypass: bool) -> Self {
+        self.bypass_page_cache = bypass;
         self
     }
 

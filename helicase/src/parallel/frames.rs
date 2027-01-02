@@ -1,6 +1,6 @@
 //! Parallel decompression of independent compressed frames (BGZF blocks, zstd frames).
 
-use super::{FramesSource, Job, with_thread_file};
+use super::{DropTracker, FramesSource, Job, with_thread_file};
 use crate::config::*;
 use crate::parser::*;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -99,12 +99,23 @@ fn parse_bgzf_frame(h: &[u8], comp_offset: usize) -> Option<Frame> {
     })
 }
 
-// Appends up to `len` bytes of the file from `offset` to `buf`.
-fn read_at(path: &Path, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
+// Appends up to `len` bytes of the file from `offset` to `buf` in reads as large as possible
+// (`read_to_end` would start from 8 KiB reads), returning the number of bytes read.
+fn read_at(path: &Path, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<usize> {
     with_thread_file(path, |file| {
         file.seek(SeekFrom::Start(offset as u64))?;
-        file.take(len as u64).read_to_end(buf)?;
-        Ok(())
+        let (start, mut filled) = (buf.len(), 0);
+        buf.resize(start + len, 0);
+        while filled < len {
+            match file.read(&mut buf[start + filled..]) {
+                Ok(0) => break,
+                Ok(read) => filled += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        buf.truncate(start + filled);
+        Ok(filled)
     })
 }
 
@@ -119,7 +130,7 @@ pub(super) fn bgzf_input_len(source: FramesSource<'_>) -> Result<Option<usize>> 
             let tail = &slice[slice.len().saturating_sub(MAX_BGZF_BLOCK_LEN)..];
             Ok(ends_with_block(tail).then_some(slice.len()))
         }
-        FramesSource::File(path) => {
+        FramesSource::File(path, _) => {
             let len = with_thread_file(path, |file| Ok(file.metadata()?.len() as usize))?;
             let mut tail = Vec::new();
             read_at(
@@ -141,23 +152,29 @@ pub(super) struct BgzfBlocks<'a> {
     limit: usize,
     window: Vec<u8>,
     window_start: usize,
+    tracker: DropTracker,
 }
 
 #[cfg(feature = "gz")]
 impl<'a> BgzfBlocks<'a> {
-    pub(super) const fn new(source: FramesSource<'a>) -> Self {
+    pub(super) fn new(source: FramesSource<'a>) -> Self {
+        let queue = match source {
+            FramesSource::Slice(_) => None,
+            FramesSource::File(_, queue) => queue.cloned(),
+        };
         Self {
             source,
             pos: 0,
             limit: 0,
             window: Vec::new(),
             window_start: 0,
+            tracker: DropTracker::new(queue),
         }
     }
 
     // Makes the window hold at least `len` bytes from `pos`, unless the file ends first.
     fn fill(&mut self, pos: usize, len: usize) -> Result<()> {
-        let FramesSource::File(path) = self.source else {
+        let FramesSource::File(path, _) = self.source else {
             return Ok(());
         };
         let window_end = self.window_start + self.window.len();
@@ -170,14 +187,19 @@ impl<'a> BgzfBlocks<'a> {
             self.window.clear();
         }
         self.window_start = pos;
-        let kept = self.window.len();
-        read_at(path, &mut self.window, pos + kept, WINDOW_LEN - kept)
+        let start = pos + self.window.len();
+        let end = (pos + WINDOW_LEN)
+            .min(self.limit.saturating_add(len))
+            .max(pos + len);
+        let read = read_at(path, &mut self.window, start, end - start)?;
+        self.tracker.record(start as u64, read);
+        Ok(())
     }
 
     fn bytes_from(&self, pos: usize) -> &[u8] {
         match self.source {
             FramesSource::Slice(slice) => &slice[pos..],
-            FramesSource::File(_) => &self.window[pos - self.window_start..],
+            FramesSource::File(..) => &self.window[pos - self.window_start..],
         }
     }
 }
@@ -303,17 +325,23 @@ pub(super) struct ZstdFrames<'a> {
     frames: &'a [Frame],
     limit: usize,
     buf: Vec<u8>,
+    tracker: DropTracker,
 }
 
 #[cfg(feature = "zstd")]
 impl<'a> ZstdFrames<'a> {
-    pub(super) const fn new(source: FramesSource<'a>, frames: &'a [Frame]) -> Self {
+    pub(super) fn new(source: FramesSource<'a>, frames: &'a [Frame]) -> Self {
+        let queue = match source {
+            FramesSource::Slice(_) => None,
+            FramesSource::File(_, queue) => queue.cloned(),
+        };
         Self {
             source,
             all_frames: frames,
             frames: &[],
             limit: 0,
             buf: Vec::new(),
+            tracker: DropTracker::new(queue),
         }
     }
 }
@@ -342,9 +370,10 @@ impl FrameSource for ZstdFrames<'_> {
         let range = frame.comp_offset..frame.comp_offset + frame.comp_len;
         let bytes = match self.source {
             FramesSource::Slice(slice) => &slice[range],
-            FramesSource::File(path) => {
+            FramesSource::File(path, _) => {
                 self.buf.clear();
-                read_at(path, &mut self.buf, frame.comp_offset, frame.comp_len)?;
+                let read = read_at(path, &mut self.buf, frame.comp_offset, frame.comp_len)?;
+                self.tracker.record(frame.comp_offset as u64, read);
                 &self.buf
             }
         };
@@ -487,6 +516,9 @@ where
                 )
             },
             |state, scratch, ticket, start, end| {
+                if start == end {
+                    return (self.process)(state, ticket, FastxParser::from_slice(&[])?);
+                }
                 scratch
                     .frames
                     .reset(start.0, end.0 + (end.1 > 0) as usize)?;

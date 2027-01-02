@@ -16,13 +16,22 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "paraseq")]
 use std::sync::Condvar;
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Target bytes per chunk when a compressed stream is decompressed by a single thread
 const STREAM_CHUNK_LEN: usize = 4 << 20;
 
 /// A record longer than a stream chunk is sent to its worker in pieces of a chunk divided by this
 const PIECES_PER_CHUNK: usize = 16;
+
+/// Largest page size on Linux, used to round dropped ranges inward so neighboring chunks'
+/// boundary pages stay cached
+const MAX_PAGE_LEN: u64 = 64 << 10;
+/// Bytes accumulated per reader before handing a range to [`DropQueue`]
+const DROP_PUSH_LEN: u64 = 16 << 20;
+/// Bytes queued globally before promoting the previous batch to `posix_fadvise`, keeping dropped
+/// pages behind active read-ahead and per-CPU LRU batches
+const DROP_BATCH_LEN: u64 = 64 << 20;
 
 /// Maximum bytes per chunk in [`ParallelFastxParser::process_parallel`], where a chunk is a batch
 #[cfg(feature = "paraseq")]
@@ -37,11 +46,11 @@ struct Job<const CONFIG: Config, Init, Process, Finish> {
     finish: Finish,
 }
 
-/// Where the compressed frames of a file are read from.
+/// Where the compressed frames of a file are read from, and an optional queue to drop read pages.
 #[derive(Clone, Copy)]
 enum FramesSource<'a> {
     Slice(&'a [u8]),
-    File(&'a Path),
+    File(&'a Path, Option<&'a Arc<DropQueue>>),
 }
 
 /// Coordinates worker threads so `on_batch_complete` runs in stream order.
@@ -119,8 +128,12 @@ where
     Finish: Fn(T) -> Result<State> + Sync,
 {
     fn run(&self, parser: ParallelFastxParser<'_, CONFIG>) -> Result<Vec<State>> {
-        let (threads, chunks, max_chunk_len) =
-            (parser.threads, parser.chunks, parser.max_chunk_len);
+        let (threads, chunks, max_chunk_len, drop_cache) = (
+            parser.threads,
+            parser.chunks,
+            parser.max_chunk_len,
+            parser.drop_page_cache,
+        );
         THREAD_FILE.with_borrow_mut(|cached| *cached = None);
         match parser.source {
             ParallelSource::Slice(slice) => self.run_bytes(slice, threads, chunks, max_chunk_len),
@@ -128,7 +141,9 @@ where
                 let mmap = unsafe { memmap2::Mmap::map(&File::open(&path)?)? };
                 self.run_bytes(&mmap, threads, chunks, max_chunk_len)
             }
-            ParallelSource::File(path) => self.run_file(&path, threads, chunks, max_chunk_len),
+            ParallelSource::File(path) => {
+                self.run_file(&path, drop_cache, threads, chunks, max_chunk_len)
+            }
             ParallelSource::Reader(reader) => {
                 self.run_stream(decompress(reader, threads)?, threads, max_chunk_len)
             }
@@ -222,8 +237,8 @@ where
                 if i >= num_chunks {
                     return None;
                 }
-                let start = resolve(scratch, i);
                 let end = resolve(scratch, i + 1);
+                let start = resolve(scratch, i);
                 Some(parse_chunk(state, scratch, i, start, end))
             },
         )
@@ -381,9 +396,13 @@ where
                         FramesSource::Slice(slice) => {
                             return self.run_gzip(slice, threads, max_chunk_len);
                         }
-                        FramesSource::File(path) => {
+                        FramesSource::File(path, queue) => {
                             let file = File::open(path)?;
                             if file.metadata()?.file_type().is_file() {
+                                let file = DropReadAt {
+                                    file,
+                                    queue: queue.cloned(),
+                                };
                                 return self.run_gzip(&file, threads, max_chunk_len);
                             }
                         }
@@ -395,7 +414,7 @@ where
                         FramesSource::Slice(slice) => {
                             frames::index_zstd_frames(&mut std::io::Cursor::new(slice))
                         }
-                        FramesSource::File(path) => {
+                        FramesSource::File(path, _) => {
                             frames::index_zstd_frames(&mut File::open(path)?)
                         }
                     };
@@ -418,12 +437,14 @@ where
         if threads == 1 {
             return self.run_single(match source {
                 FramesSource::Slice(slice) => FastxParser::from_reader(std::io::Cursor::new(slice)),
-                FramesSource::File(path) => FastxParser::from_file(path),
+                FramesSource::File(path, queue) => open_single(path, queue.cloned()),
             });
         }
         let reader: Box<dyn Read + Send + '_> = match source {
             FramesSource::Slice(slice) => Box::new(std::io::Cursor::new(slice)),
-            FramesSource::File(path) => Box::new(File::open(path)?),
+            FramesSource::File(path, queue) => {
+                Box::new(DropReader::new(File::open(path)?, 0, queue.cloned()))
+            }
         };
         self.run_stream(decompress(reader, threads)?, threads, max_chunk_len)
     }
@@ -431,13 +452,15 @@ where
     fn run_file(
         &self,
         path: &Path,
+        drop_cache: bool,
         threads: usize,
         custom_chunks: Option<usize>,
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
+        let queue = DropQueue::open(path, drop_cache)?;
         if let Some(format) = CompressionFormat::from_path(path)? {
             return self.run_compressed(
-                FramesSource::File(path),
+                FramesSource::File(path, queue.as_ref()),
                 format,
                 threads,
                 custom_chunks,
@@ -448,7 +471,7 @@ where
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if (threads == 1 && file_len <= max_chunk_len as u64) || file_len < 32 * 1024 {
-            return self.run_single(FastxParser::from_file(path));
+            return self.run_single(open_single(path, queue));
         }
         let mut first_byte = [0u8; 1];
         file.read_exact(&mut first_byte)?;
@@ -478,8 +501,8 @@ where
             |state, (_, reader_buf), ticket, start, end| {
                 with_thread_file(path, |file| {
                     file.seek(SeekFrom::Start(start))?;
-                    let parser =
-                        FastxParser::from_raw_reader_with_buf(file.take(end - start), reader_buf)?;
+                    let file = DropReader::new(file, start, queue.clone()).take(end - start);
+                    let parser = FastxParser::from_raw_reader_with_buf(file, reader_buf)?;
                     (self.process)(state, ticket, parser)
                 })
             },
@@ -736,6 +759,246 @@ fn with_thread_file<T>(path: &Path, f: impl FnOnce(&mut File) -> Result<T>) -> R
     })
 }
 
+/// Opens `path` for a single parser, dropping read pages behind it if `queue` is set.
+fn open_single<'a, const CONFIG: Config>(
+    path: &Path,
+    queue: Option<Arc<DropQueue>>,
+) -> Result<FastxParser<'a, CONFIG>> {
+    if queue.is_some() {
+        FastxParser::from_reader(DropReader::new(File::open(path)?, 0, queue))
+    } else {
+        FastxParser::from_file(path)
+    }
+}
+
+struct DropPending {
+    // Current generation accumulating read ranges up to `DROP_BATCH_LEN`
+    current: Vec<(u64, u64)>,
+    current_bytes: u64,
+    // Previous generation kept warm so active read-ahead and per-CPU LRU batches drain
+    lagging: Vec<(u64, u64)>,
+    // Older ranges ready to be coalesced and evicted by one thread at a time
+    ready: Vec<(u64, u64)>,
+}
+
+/// Serialized, lagging page-cache dropper shared across all readers of a file.
+pub(super) struct DropQueue {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: File,
+    file_len: u64,
+    pending: Mutex<DropPending>,
+    fadvise_lock: Mutex<()>,
+}
+
+impl DropQueue {
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::missing_const_for_fn))]
+    fn open(path: &Path, enabled: bool) -> std::io::Result<Option<Arc<Self>>> {
+        #[cfg(target_os = "linux")]
+        if enabled {
+            let file = File::open(path)?;
+            let file_len = file.metadata()?.len();
+            return Ok(Some(Arc::new(Self {
+                file,
+                file_len,
+                pending: Mutex::new(DropPending {
+                    current: Vec::new(),
+                    current_bytes: 0,
+                    lagging: Vec::new(),
+                    ready: Vec::new(),
+                }),
+                fadvise_lock: Mutex::new(()),
+            })));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (path, enabled);
+        Ok(None)
+    }
+
+    fn push(&self, start: u64, end: u64) {
+        if end <= start {
+            return;
+        }
+        let should_drain = {
+            let p = &mut *self.pending.lock().unwrap();
+            p.current.push((start, end));
+            p.current_bytes += end - start;
+            if p.current_bytes >= DROP_BATCH_LEN {
+                p.ready.append(&mut p.lagging);
+                core::mem::swap(&mut p.lagging, &mut p.current);
+                p.current_bytes = 0;
+            }
+            !p.ready.is_empty()
+        };
+        if should_drain && let Ok(_guard) = self.fadvise_lock.try_lock() {
+            let mut batch = {
+                let mut p = self.pending.lock().unwrap();
+                core::mem::take(&mut p.ready)
+            };
+            self.evict(&mut batch);
+        }
+    }
+
+    fn evict(&self, ranges: &mut Vec<(u64, u64)>) {
+        coalesce_ranges(ranges, self.file_len);
+        #[cfg(target_os = "linux")]
+        {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&self.file);
+            for &(start, end) in ranges.iter() {
+                let len = if end >= self.file_len { 0 } else { end - start };
+                // SAFETY: only advises the kernel about an open file descriptor
+                unsafe {
+                    libc::posix_fadvise(
+                        fd,
+                        start as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    )
+                };
+            }
+        }
+    }
+}
+
+impl Drop for DropQueue {
+    fn drop(&mut self) {
+        let mut all = {
+            let p = self.pending.get_mut().unwrap();
+            let mut all = core::mem::take(&mut p.ready);
+            all.append(&mut p.lagging);
+            all.append(&mut p.current);
+            all
+        };
+        self.evict(&mut all);
+    }
+}
+
+/// Sorts and merges adjacent/overlapping ranges, then rounds each merged range inward to
+/// [`MAX_PAGE_LEN`] boundaries (keeping EOF exact) so adjacent unread chunks are not evicted early.
+fn coalesce_ranges(ranges: &mut Vec<(u64, u64)>, file_len: u64) {
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut out = 0;
+    for i in 1..ranges.len() {
+        let (start, end) = ranges[i];
+        if start <= ranges[out].1 {
+            ranges[out].1 = ranges[out].1.max(end);
+        } else {
+            out += 1;
+            ranges[out] = (start, end);
+        }
+    }
+    ranges.truncate(out + 1);
+    ranges.retain_mut(|(start, end)| {
+        *start = (*start).next_multiple_of(MAX_PAGE_LEN);
+        if *end < file_len {
+            *end &= !(MAX_PAGE_LEN - 1);
+        }
+        *end > *start
+    });
+}
+
+/// Accumulates contiguous reads per reader and submits them in [`DROP_PUSH_LEN`] chunks.
+pub(super) struct DropTracker {
+    queue: Option<Arc<DropQueue>>,
+    start: u64,
+    end: u64,
+}
+
+impl DropTracker {
+    pub(super) const fn new(queue: Option<Arc<DropQueue>>) -> Self {
+        Self {
+            queue,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    pub(super) fn record(&mut self, pos: u64, len: usize) {
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let end = pos + len as u64;
+        if self.end == self.start {
+            (self.start, self.end) = (pos, end);
+        } else if pos == self.end {
+            self.end = end;
+        } else {
+            let (prev_start, prev_end) = (self.start, self.end);
+            (self.start, self.end) = (pos, end);
+            queue.push(prev_start, prev_end);
+        }
+        if self.end - self.start >= DROP_PUSH_LEN {
+            let (s, e) = (self.start, self.end);
+            (self.start, self.end) = (e, e);
+            queue.push(s, e);
+        }
+    }
+}
+
+impl Drop for DropTracker {
+    fn drop(&mut self) {
+        if let Some(queue) = &self.queue
+            && self.end > self.start
+        {
+            queue.push(self.start, self.end);
+        }
+    }
+}
+
+/// Reads a file from `pos` and reports read ranges to a shared [`DropQueue`].
+struct DropReader<F> {
+    file: F,
+    pos: u64,
+    tracker: DropTracker,
+}
+
+impl<F> DropReader<F> {
+    const fn new(file: F, pos: u64, queue: Option<Arc<DropQueue>>) -> Self {
+        Self {
+            file,
+            pos,
+            tracker: DropTracker::new(queue),
+        }
+    }
+}
+
+impl<F: Read> Read for DropReader<F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.file.read(buf)?;
+        self.tracker.record(self.pos, len);
+        self.pos += len as u64;
+        Ok(len)
+    }
+}
+
+#[cfg(feature = "rapidgzip")]
+struct DropReadAt {
+    file: File,
+    queue: Option<Arc<DropQueue>>,
+}
+
+#[cfg(feature = "rapidgzip")]
+impl rapidgzip_core::ReadAt for DropReadAt {
+    fn len(&self) -> io::Result<u64> {
+        rapidgzip_core::ReadAt::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let len = rapidgzip_core::ReadAt::read_at(&self.file, offset, buf)?;
+        if let Some(queue) = &self.queue
+            && len > 0
+        {
+            queue.push(offset, offset + len as u64);
+        }
+        Ok(len)
+    }
+}
+
 /// Trait for return types of [`ParallelFastxParser::for_each`] and [`ParallelFastxParser::for_each_with`] closures.
 ///
 /// Implemented for `()` (infallible) and [`Result<()>`].
@@ -807,6 +1070,7 @@ pub struct ParallelFastxParser<'a, const CONFIG: Config> {
     threads: usize,
     chunks: Option<usize>,
     max_chunk_len: usize,
+    drop_page_cache: bool,
 }
 
 impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
@@ -816,6 +1080,7 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             chunks: None,
             max_chunk_len: usize::MAX,
+            drop_page_cache: false,
         }
     }
 
@@ -880,6 +1145,19 @@ impl<'a, const CONFIG: Config> ParallelFastxParser<'a, CONFIG> {
     #[inline]
     pub fn chunks(mut self, num_chunks: usize) -> Self {
         self.chunks = Some(num_chunks.max(1));
+        self
+    }
+
+    /// Drops consumed pages of a [`from_file`](Self::from_file) input from the page cache with
+    /// lagging, serialized `POSIX_FADV_DONTNEED` calls (Linux only, ignored elsewhere and on
+    /// other inputs).
+    ///
+    /// Useful when the page cache counts against a memory limit, as in a Slurm job with a memory
+    /// cgroup: reading files larger than the limit then stalls on memory reclaim.
+    /// Off by default, since a file read again soon would then be read from disk again.
+    #[inline]
+    pub const fn drop_page_cache(mut self, drop: bool) -> Self {
+        self.drop_page_cache = drop;
         self
     }
 

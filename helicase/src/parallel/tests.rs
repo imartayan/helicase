@@ -88,9 +88,15 @@ fn long_records_split_once() {
                 let parser = ParallelFastxParser::<CONFIG>::from_slice(&input);
                 let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
                 assert_eq!(res, expected, "slice, {id}");
-                let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
-                let res = count_parallel(parser.threads(threads).chunks(chunks)).unwrap();
-                assert_eq!(res, expected, "file, {id}");
+                for drop in [false, true] {
+                    let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
+                    let parser = parser.threads(threads).chunks(chunks).drop_page_cache(drop);
+                    assert_eq!(
+                        count_parallel(parser).unwrap(),
+                        expected,
+                        "file {drop}, {id}"
+                    );
+                }
             }
         }
     }
@@ -176,6 +182,14 @@ fn gzip_chunks_match_sequential() {
                 assert_eq!(res, expected, "{threads} threads, chunks of {chunk_len}");
             }
         }
+        let path = std::env::temp_dir().join("helicase_gzip_chunks_match_sequential.gz");
+        std::fs::write(&path, &gz).unwrap();
+        for threads in [1, 3] {
+            let parser = ParallelFastxParser::<CONFIG>::from_file(&path).unwrap();
+            let res = count_parallel(parser.threads(threads).drop_page_cache(true)).unwrap();
+            assert_eq!(res, expected, "file, {threads} threads");
+        }
+        let _ = std::fs::remove_file(path);
     }
     let empty_gz = gz_compress(b"");
     let counts = ParallelFastxParser::<CONFIG>::from_slice(&empty_gz)
@@ -234,4 +248,25 @@ fn thread_file_follows_path() {
     }
     let _ = std::fs::remove_file(a);
     let _ = std::fs::remove_file(b);
+}
+
+#[test]
+fn coalesce_ranges_merges_and_rounds_inward() {
+    let p = MAX_PAGE_LEN;
+    let file_len = 10 * p + 1234;
+    // Adjacent ranges merge across an unaligned cut, isolated sub-page range is skipped, EOF kept
+    let mut ranges = vec![
+        (2 * p + 500, 4 * p + 100),
+        (0, 2 * p + 500),
+        (5 * p + 100, 5 * p + 2000),
+        (7 * p + 10, 9 * p + 20),
+        (9 * p + 20, file_len),
+    ];
+    coalesce_ranges(&mut ranges, file_len);
+    assert_eq!(ranges, vec![(0, 4 * p), (8 * p, file_len)]);
+
+    // Small file fitting inside one page drops to EOF cleanly
+    let mut small = vec![(0, 5000)];
+    coalesce_ranges(&mut small, 5000);
+    assert_eq!(small, vec![(0, 5000)]);
 }

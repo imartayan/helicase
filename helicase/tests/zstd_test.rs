@@ -42,26 +42,37 @@ mod tests {
         std::fs::write(temp_file, &zst_data).unwrap();
 
         for threads in [1, 2, 4, 8] {
-            let (total_records, total_len) = ParallelFastxParser::<CONFIG>::from_file(temp_file)
-                .unwrap()
-                .threads(threads)
-                .for_each_with(
-                    || (0, 0),
-                    |(count, len), mut parser| {
-                        while let Some(event) = parser.next() {
-                            event?;
-                            *count += 1;
-                            *len += parser.get_dna_len();
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap()
-                .into_iter()
-                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            for drop in [false, true] {
+                let (total_records, total_len) =
+                    ParallelFastxParser::<CONFIG>::from_file(temp_file)
+                        .unwrap()
+                        .threads(threads)
+                        .drop_page_cache(drop)
+                        .for_each_with(
+                            || (0, 0),
+                            |(count, len), mut parser| {
+                                while let Some(event) = parser.next() {
+                                    event?;
+                                    *count += 1;
+                                    *len += parser.get_dna_len();
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
 
-            assert_eq!(total_records, 5000, "Failed at threads={threads}");
-            assert_eq!(total_len, 5000 * 30, "Failed at threads={threads}");
+                assert_eq!(
+                    total_records, 5000,
+                    "Failed at threads={threads} drop={drop}"
+                );
+                assert_eq!(
+                    total_len,
+                    5000 * 30,
+                    "Failed at threads={threads} drop={drop}"
+                );
+            }
 
             // Verify from_file_mmap
             let (mmap_records, mmap_len) = ParallelFastxParser::<CONFIG>::from_file_mmap(temp_file)
@@ -209,26 +220,37 @@ mod tests {
         std::fs::write(temp_file, &compressed).unwrap();
 
         for threads in [1, 2, 4] {
-            let (total_records, total_len) = ParallelFastxParser::<CONFIG>::from_file(temp_file)
-                .unwrap()
-                .threads(threads)
-                .for_each_with(
-                    || (0, 0),
-                    |(count, len), mut parser| {
-                        while let Some(event) = parser.next() {
-                            event?;
-                            *count += 1;
-                            *len += parser.get_dna_len();
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap()
-                .into_iter()
-                .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            for drop in [false, true] {
+                let (total_records, total_len) =
+                    ParallelFastxParser::<CONFIG>::from_file(temp_file)
+                        .unwrap()
+                        .threads(threads)
+                        .drop_page_cache(drop)
+                        .for_each_with(
+                            || (0, 0),
+                            |(count, len), mut parser| {
+                                while let Some(event) = parser.next() {
+                                    event?;
+                                    *count += 1;
+                                    *len += parser.get_dna_len();
+                                }
+                                Ok(())
+                            },
+                        )
+                        .unwrap()
+                        .into_iter()
+                        .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
 
-            assert_eq!(total_records, 1000, "Failed at threads={threads}");
-            assert_eq!(total_len, 1000 * 30, "Failed at threads={threads}");
+                assert_eq!(
+                    total_records, 1000,
+                    "Failed at threads={threads} drop={drop}"
+                );
+                assert_eq!(
+                    total_len,
+                    1000 * 30,
+                    "Failed at threads={threads} drop={drop}"
+                );
+            }
         }
 
         let _ = std::fs::remove_file(temp_file);

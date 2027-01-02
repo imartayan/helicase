@@ -242,7 +242,7 @@ fn thread_file_follows_path() {
     std::fs::write(&b, b"b").unwrap();
     for (path, expected) in [(&a, b'a'), (&b, b'b'), (&a, b'a')] {
         let mut byte = [0];
-        with_thread_file(path, false, |file| {
+        with_thread_file(path, false, |file, _| {
             file.seek(SeekFrom::Start(0))?;
             Ok(file.read_exact(&mut byte)?)
         })
@@ -261,7 +261,8 @@ fn direct_reads_match_file() {
         .map(|i| (i % 251) as u8)
         .collect();
     std::fs::write(&path, &data).unwrap();
-    let file = open_file(&path, true).unwrap();
+    let (file, _) = open_file(&path, true).unwrap();
+    let mut direct_buf = Vec::new();
     for pos in [
         0,
         1,
@@ -269,12 +270,32 @@ fn direct_reads_match_file() {
         DIRECT_ALIGN + 3,
         DIRECT_READ_LEN - 5,
         data.len() - 10,
+        data.len(),
     ] {
         let mut read = Vec::new();
-        FileReader::new(&file, pos as u64, true)
-            .read_to_end(&mut read)
-            .unwrap();
-        assert!(read == data[pos..], "pos {pos}");
+        let mut reader = FileReader::new(&file, pos as u64, true);
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        reader.read_to_end(&mut read).unwrap();
+        assert!(read == data[pos..], "FileReader pos {pos}");
+
+        let mut buf_read = Vec::new();
+        let mut buf_reader = DirectBufReader::new(&file, pos as u64, u64::MAX, &mut direct_buf);
+        assert_eq!(buf_reader.read(&mut []).unwrap(), 0);
+        buf_reader.read_to_end(&mut buf_read).unwrap();
+        assert!(buf_read == data[pos..], "DirectBufReader pos {pos}");
+
+        let end = (pos + DIRECT_READ_LEN + 123).min(data.len());
+        let mut sub_read = Vec::new();
+        let mut sub_reader = DirectBufReader::new(&file, pos as u64, end as u64, &mut direct_buf);
+        let mut small = [0u8; 4099];
+        loop {
+            let n = sub_reader.read(&mut small).unwrap();
+            if n == 0 {
+                break;
+            }
+            sub_read.extend_from_slice(&small[..n]);
+        }
+        assert!(sub_read == data[pos..end], "DirectBufReader {pos}..{end}");
     }
     let _ = std::fs::remove_file(path);
 }

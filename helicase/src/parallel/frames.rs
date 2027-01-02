@@ -1,8 +1,11 @@
 //! Parallel decompression of independent compressed frames (BGZF blocks, zstd frames).
 
+#[cfg(all(unix, feature = "gz"))]
+use super::{DIRECT_READ_LEN, DIRECT_STRIPE_ALIGN};
 use super::{FileReader, FramesSource, Job, with_thread_file};
 use crate::config::*;
 use crate::parser::*;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -30,7 +33,8 @@ pub struct Frame {
 
 pub(super) trait FrameSource: Sized + Send {
     // Positions the source on the first frame starting at or after `pos`, stopping at `limit`.
-    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()>;
+    // `probe` is true during boundary scans, which usually inspect only the first frame.
+    fn reset(&mut self, pos: usize, limit: usize, probe: bool) -> io::Result<()>;
 
     // Next non-empty frame starting before the limit, with its compressed bytes.
     fn next_frame(&mut self) -> io::Result<Option<(Frame, &[u8])>>;
@@ -99,24 +103,36 @@ fn parse_bgzf_frame(h: &[u8], comp_offset: usize) -> Option<Frame> {
     })
 }
 
-// Appends up to `len` bytes of the file from `offset` to `buf`, see [`FileReader`]. In reads as large
+// Appends up to `len` bytes of `file` from `offset` to `buf`, see [`FileReader`]. In reads as large
 // as possible, `read_to_end` would start from 8 KiB reads.
-fn read_at(path: &Path, bypass: bool, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
-    with_thread_file(path, bypass, |file| {
+fn read_into(
+    file: &mut File,
+    direct: bool,
+    buf: &mut Vec<u8>,
+    offset: usize,
+    len: usize,
+) -> Result<()> {
+    if !direct {
         file.seek(SeekFrom::Start(offset as u64))?;
-        let (start, mut filled) = (buf.len(), 0);
-        buf.resize(start + len, 0);
-        let mut file = FileReader::new(file, offset as u64, bypass);
-        while filled < len {
-            match file.read(&mut buf[start + filled..]) {
-                Ok(0) => break,
-                Ok(read) => filled += read,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
+    }
+    let (start, mut filled) = (buf.len(), 0);
+    buf.resize(start + len, 0);
+    let mut file = FileReader::new(file, offset as u64, direct);
+    while filled < len {
+        match file.read(&mut buf[start + filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
         }
-        buf.truncate(start + filled);
-        Ok(())
+    }
+    buf.truncate(start + filled);
+    Ok(())
+}
+
+fn read_at(path: &Path, bypass: bool, buf: &mut Vec<u8>, offset: usize, len: usize) -> Result<()> {
+    with_thread_file(path, bypass, |file, direct| {
+        read_into(file, direct, buf, offset, len)
     })
 }
 
@@ -132,7 +148,7 @@ pub(super) fn bgzf_input_len(source: FramesSource<'_>) -> Result<Option<usize>> 
             Ok(ends_with_block(tail).then_some(slice.len()))
         }
         FramesSource::File(path, _) => {
-            let len = with_thread_file(path, false, |file| Ok(file.metadata()?.len() as usize))?;
+            let len = with_thread_file(path, false, |file, _| Ok(file.metadata()?.len() as usize))?;
             let mut tail = Vec::new();
             read_at(
                 path,
@@ -152,6 +168,7 @@ pub(super) struct BgzfBlocks<'a> {
     source: FramesSource<'a>,
     pos: usize,
     limit: usize,
+    probe: bool,
     window: Vec<u8>,
     window_start: usize,
 }
@@ -163,6 +180,7 @@ impl<'a> BgzfBlocks<'a> {
             source,
             pos: 0,
             limit: 0,
+            probe: false,
             window: Vec::new(),
             window_start: 0,
         }
@@ -183,14 +201,20 @@ impl<'a> BgzfBlocks<'a> {
             self.window.clear();
         }
         self.window_start = pos;
-        let kept = self.window.len();
-        read_at(
-            path,
-            bypass,
-            &mut self.window,
-            pos + kept,
-            WINDOW_LEN - kept,
-        )
+        let start = pos + self.window.len();
+        let max_end = self.limit.saturating_add(len);
+        with_thread_file(path, bypass, |file, direct| {
+            #[cfg(unix)]
+            let target_end = if direct && !self.probe {
+                start + DIRECT_READ_LEN - (start % DIRECT_STRIPE_ALIGN)
+            } else {
+                pos + WINDOW_LEN
+            };
+            #[cfg(not(unix))]
+            let target_end = pos + WINDOW_LEN;
+            let end = target_end.min(max_end).max(pos + len);
+            read_into(file, direct, &mut self.window, start, end - start)
+        })
     }
 
     fn bytes_from(&self, pos: usize) -> &[u8] {
@@ -205,8 +229,9 @@ impl<'a> BgzfBlocks<'a> {
 impl FrameSource for BgzfBlocks<'_> {
     // Starts at the first block header at or after `pos`, accepted if the next block (or the
     // end of the input) follows it. `pos` can be anywhere.
-    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()> {
+    fn reset(&mut self, pos: usize, limit: usize, probe: bool) -> io::Result<()> {
         self.limit = limit;
+        self.probe = probe;
         self.fill(pos, RESYNC_LEN)?;
         let h = self.bytes_from(pos);
         // The input starts with a block: a bad one is reported when read, never skipped
@@ -339,7 +364,7 @@ impl<'a> ZstdFrames<'a> {
 
 #[cfg(feature = "zstd")]
 impl FrameSource for ZstdFrames<'_> {
-    fn reset(&mut self, pos: usize, limit: usize) -> io::Result<()> {
+    fn reset(&mut self, pos: usize, limit: usize, _probe: bool) -> io::Result<()> {
         // The frame whose middle is the first at or after `pos`, to round to the nearest
         let idx = self
             .all_frames
@@ -479,7 +504,7 @@ where
         max_chunk_len: usize,
     ) -> Result<Vec<State>> {
         let mut frames = new_source();
-        frames.reset(0, len)?;
+        frames.reset(0, len, true)?;
         let Some((first, first_bytes)) = frames.next_frame()? else {
             return self.run_single(FastxParser::from_slice(&[]));
         };
@@ -499,7 +524,7 @@ where
             || FrameScratch::<S, D>::new(new_source()),
             |scratch, i| {
                 let window = i * len / num_chunks..(i + 1) * len / num_chunks;
-                scratch.frames.reset(window.start, window.end).ok()?;
+                scratch.frames.reset(window.start, window.end, true).ok()?;
                 let decoder = match &mut scratch.decoder {
                     Some(d) => d,
                     None => scratch.decoder.insert(D::new().ok()?),
@@ -512,9 +537,12 @@ where
                 )
             },
             |state, scratch, ticket, start, end| {
+                if start == end {
+                    return (self.process)(state, ticket, FastxParser::from_slice(&[])?);
+                }
                 scratch
                     .frames
-                    .reset(start.0, end.0 + (end.1 > 0) as usize)?;
+                    .reset(start.0, end.0 + (end.1 > 0) as usize, false)?;
                 let decoder = match &mut scratch.decoder {
                     Some(d) => d,
                     None => scratch.decoder.insert(D::new()?),

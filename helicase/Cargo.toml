@@ -27,7 +27,7 @@ sirocco = { version = "0.4", default-features = false, optional = true }
 zefiro = { version = "1.1", default-features = false, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = { version = "0.2", default-features = false }
+libc = { version = "0.2", default-features = false, optional = true }
 
 [dev-dependencies]
 fastx-gen = { path = "../fastx-gen" }
@@ -37,7 +37,7 @@ zstd = "0.14"
 
 [features]
 default = ["std", "gz", "zstd"]
-std = ["dep:deko", "dep:memmap2", "memchr/std", "sirocco?/std", "zefiro?/std"]
+std = ["dep:deko", "dep:libc", "dep:memmap2", "memchr/std", "sirocco?/std", "zefiro?/std"]
 bz2 = ["std", "deko/bzip2"]
 gz = ["std", "dep:sirocco"]
 rapidgzip = ["gz", "dep:rapidgzip-core"]

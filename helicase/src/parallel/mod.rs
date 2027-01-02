@@ -27,7 +27,10 @@ const PIECES_PER_CHUNK: usize = 16;
 /// Alignment of the offsets, lengths and buffers of reads bypassing the page cache (`O_DIRECT`)
 #[cfg(unix)]
 const DIRECT_ALIGN: usize = 4096;
-/// Bytes read at most per read bypassing the page cache, and per read of a stream bypassing it
+/// Stripe alignment for sequential direct reads, so reads after the first stay 4 KiB- and stripe-aligned
+#[cfg(unix)]
+const DIRECT_STRIPE_ALIGN: usize = 1 << 20;
+/// Bytes per read of a file bypassing the page cache, large since the kernel then reads nothing ahead
 const DIRECT_READ_LEN: usize = 4 << 20;
 
 /// Maximum bytes per chunk in [`ParallelFastxParser::process_parallel`], where a chunk is a batch
@@ -234,8 +237,8 @@ where
                 if i >= num_chunks {
                     return None;
                 }
-                let start = resolve(scratch, i);
                 let end = resolve(scratch, i + 1);
+                let start = resolve(scratch, i);
                 Some(parse_chunk(state, scratch, i, start, end))
             },
         )
@@ -394,9 +397,9 @@ where
                             return self.run_gzip(slice, threads, max_chunk_len);
                         }
                         FramesSource::File(path, bypass) => {
-                            let file = open_file(path, bypass)?;
+                            let (file, direct) = open_file(path, bypass)?;
                             if file.metadata()?.file_type().is_file() {
-                                let file = FileReader::new(file, 0, bypass);
+                                let file = FileReader::new(file, 0, direct);
                                 return self.run_gzip(&file, threads, max_chunk_len);
                             }
                         }
@@ -476,25 +479,33 @@ where
             num_chunks,
             threads,
             (0, file_len),
-            || (Vec::new(), Vec::new()),
-            |(probe_buf, _), i| {
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(probe_buf, _, _), i| {
                 let pos = i as u64 * chunk_len;
                 let window_end = if i + 1 < num_chunks {
                     pos + chunk_len
                 } else {
                     file_len
                 };
-                with_thread_file(path, bypass, |f| {
-                    let reader = FileReader::new(f, pos, bypass);
+                with_thread_file(path, bypass, |f, direct| {
+                    let reader = FileReader::new(f, pos, direct);
                     probe_file_record_start(reader, pos, window_end, file_len, format, probe_buf)
                 })
                 .unwrap_or(Some(pos))
             },
-            |state, (_, reader_buf), ticket, start, end| {
-                with_thread_file(path, bypass, |file| {
+            |state, (_, reader_buf, direct_buf), ticket, start, end| {
+                with_thread_file(path, bypass, |file, direct| {
+                    #[cfg(unix)]
+                    if direct {
+                        let file = DirectBufReader::new(file, start, end, direct_buf);
+                        let parser = FastxParser::from_raw_reader_with_buf(file, reader_buf)?;
+                        return (self.process)(state, ticket, parser);
+                    }
+                    #[cfg(not(unix))]
+                    let _ = (direct, direct_buf);
                     file.seek(SeekFrom::Start(start))?;
-                    let file = FileReader::new(file, start, bypass).take(end - start);
-                    let parser = FastxParser::from_raw_reader_with_buf(file, reader_buf)?;
+                    let parser =
+                        FastxParser::from_raw_reader_with_buf(file.take(end - start), reader_buf)?;
                     (self.process)(state, ticket, parser)
                 })
             },
@@ -740,7 +751,7 @@ fn probe_file_record_start(
 }
 
 thread_local! {
-    static THREAD_FILE: RefCell<Option<(PathBuf, bool, File)>> = const { RefCell::new(None) };
+    static THREAD_FILE: RefCell<Option<(PathBuf, bool, bool, File)>> = const { RefCell::new(None) };
     #[cfg(unix)]
     static DIRECT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -751,62 +762,76 @@ thread_local! {
 fn with_thread_file<T>(
     path: &Path,
     bypass: bool,
-    f: impl FnOnce(&mut File) -> Result<T>,
+    f: impl FnOnce(&mut File, bool) -> Result<T>,
 ) -> Result<T> {
     THREAD_FILE.with_borrow_mut(|cached| match cached {
-        Some((cached_path, cached_bypass, file))
+        Some((cached_path, cached_bypass, direct, file))
             if cached_path == path && *cached_bypass == bypass =>
         {
-            f(file)
+            f(file, *direct)
         }
-        _ => f(&mut cached
-            .insert((path.to_path_buf(), bypass, open_file(path, bypass)?))
-            .2),
+        _ => {
+            let (file, direct) = open_file(path, bypass)?;
+            let (_, _, direct, file) = cached.insert((path.to_path_buf(), bypass, direct, file));
+            f(file, *direct)
+        }
     })
 }
 
 /// Opens `path`, with `O_DIRECT` to bypass the page cache if `bypass` on Linux, unless the file
-/// system does not support it.
-fn open_file(path: &Path, bypass: bool) -> std::io::Result<File> {
+/// system does not support it. Returns the file and whether direct I/O is active.
+fn open_file(path: &Path, bypass: bool) -> std::io::Result<(File, bool)> {
     let file = File::open(path)?;
     #[cfg(target_os = "linux")]
-    if bypass {
+    let direct = if bypass {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
         // SAFETY: only sets a flag of an open file descriptor, a failure keeps the page cache
-        unsafe {
-            libc::fcntl(
-                fd,
-                libc::F_SETFL,
-                libc::fcntl(fd, libc::F_GETFL) | libc::O_DIRECT,
-            )
-        };
-    }
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } == 0
+    } else {
+        false
+    };
     #[cfg(not(target_os = "linux"))]
-    let _ = bypass;
-    Ok(file)
+    let direct = {
+        let _ = bypass;
+        false
+    };
+    Ok((file, direct))
 }
 
 /// Opens `path` to read it in order, in reads of [`DIRECT_READ_LEN`] if it bypasses the page cache
 /// since the kernel then reads nothing ahead.
 fn open_stream(path: &Path, bypass: bool) -> std::io::Result<Box<dyn Read + Send>> {
-    let file = FileReader::new(open_file(path, bypass)?, 0, bypass);
-    Ok(if bypass {
-        Box::new(std::io::BufReader::with_capacity(DIRECT_READ_LEN, file))
-    } else {
-        Box::new(file)
-    })
+    let (file, direct) = open_file(path, bypass)?;
+    #[cfg(unix)]
+    if direct {
+        return Ok(Box::new(DirectBufReader::new(
+            file,
+            0,
+            u64::MAX,
+            Vec::new(),
+        )));
+    }
+    #[cfg(not(unix))]
+    let _ = direct;
+    Ok(Box::new(file))
 }
 
-/// Opens `path` for a single parser, through [`open_stream`] if it bypasses the page cache.
+/// Opens `path` for a single parser, through [`DirectBufReader`] if it bypasses the page cache.
 fn open_single<'a, const CONFIG: Config>(
     path: &Path,
     bypass: bool,
 ) -> Result<FastxParser<'a, CONFIG>> {
     if bypass {
-        FastxParser::from_reader(open_stream(path, true)?)
-    } else {
-        FastxParser::from_file(path)
+        let (file, direct) = open_file(path, true)?;
+        #[cfg(unix)]
+        if direct {
+            return FastxParser::from_reader(DirectBufReader::new(file, 0, u64::MAX, Vec::new()));
+        }
+        #[cfg(not(unix))]
+        let _ = direct;
     }
+    FastxParser::from_file(path)
 }
 
 /// Reads a file from `pos` (where it was sought to), see [`read_direct_at`] if `bypass`.
@@ -857,24 +882,100 @@ impl rapidgzip_core::ReadAt for FileReader<File> {
     }
 }
 
+/// Buffered direct reader that reads aligned [`DIRECT_READ_LEN`] chunks directly into `buf`
+/// (reusable across chunks), avoiding the extra copy and allocation of `BufReader`.
+#[cfg(unix)]
+struct DirectBufReader<F, B = Vec<u8>> {
+    file: F,
+    pos: u64,
+    end: u64,
+    buf: B,
+    buf_pos: usize,
+    buf_end: usize,
+}
+
+#[cfg(unix)]
+impl<F, B> DirectBufReader<F, B> {
+    const fn new(file: F, pos: u64, end: u64, buf: B) -> Self {
+        Self {
+            file,
+            pos,
+            end,
+            buf,
+            buf_pos: 0,
+            buf_end: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<F: core::borrow::Borrow<File>, B: core::borrow::BorrowMut<Vec<u8>>> Read
+    for DirectBufReader<F, B>
+{
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if self.buf_pos == self.buf_end {
+            let rem = self.end.saturating_sub(self.pos);
+            if rem == 0 {
+                return Ok(0);
+            }
+            let aligned_len = DIRECT_READ_LEN as u64 - (self.pos % DIRECT_STRIPE_ALIGN as u64);
+            let want = aligned_len.min(rem) as usize;
+            let (start, len) =
+                read_direct_into(self.file.borrow(), self.pos, want, self.buf.borrow_mut())?;
+            if len == 0 {
+                return Ok(0);
+            }
+            self.pos += len as u64;
+            self.buf_pos = start;
+            self.buf_end = start + len;
+        }
+        let n = (self.buf_end - self.buf_pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf.borrow()[self.buf_pos..self.buf_pos + n]);
+        self.buf_pos += n;
+        Ok(n)
+    }
+}
+
+/// Reads up to `max_bytes` (capped to [`DIRECT_READ_LEN`]) of `file` from `pos` into an aligned
+/// region of `direct_buf`, returning `(start, len)` of the requested bytes inside `direct_buf`.
+#[cfg(unix)]
+fn read_direct_into(
+    file: &File,
+    pos: u64,
+    max_bytes: usize,
+    direct_buf: &mut Vec<u8>,
+) -> std::io::Result<(usize, usize)> {
+    let want = max_bytes.min(DIRECT_READ_LEN);
+    if want == 0 {
+        return Ok((0, 0));
+    }
+    let skip = pos as usize % DIRECT_ALIGN;
+    let len = (skip + want).next_multiple_of(DIRECT_ALIGN);
+    if direct_buf.len() < len + DIRECT_ALIGN {
+        direct_buf.resize(len + DIRECT_ALIGN, 0);
+    }
+    let offset = direct_buf.as_ptr().align_offset(DIRECT_ALIGN);
+    let aligned = &mut direct_buf[offset..offset + len];
+    let read = loop {
+        match std::os::unix::fs::FileExt::read_at(file, aligned, pos - skip as u64) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            res => break res?,
+        }
+    };
+    Ok((offset + skip, read.saturating_sub(skip).min(want)))
+}
+
 /// Reads `file` from `pos` into `buf` with an aligned read into a buffer of the thread, as `O_DIRECT`
-/// requires, then copies the bytes asked for (at most [`DIRECT_READ_LEN`] minus the alignment).
+/// requires, then copies the bytes asked for (at most [`DIRECT_READ_LEN`]).
 #[cfg(unix)]
 fn read_direct_at(file: &File, pos: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     DIRECT_BUF.with_borrow_mut(|direct_buf| {
-        let skip = pos as usize % DIRECT_ALIGN;
-        let len = (skip + buf.len())
-            .next_multiple_of(DIRECT_ALIGN)
-            .min(DIRECT_READ_LEN);
-        if direct_buf.len() < len + DIRECT_ALIGN {
-            direct_buf.resize(len + DIRECT_ALIGN, 0);
-        }
-        let offset = direct_buf.as_ptr().align_offset(DIRECT_ALIGN);
-        let aligned = &mut direct_buf[offset..offset + len];
-        let read = std::os::unix::fs::FileExt::read_at(file, aligned, pos - skip as u64)?;
-        let copied = read.saturating_sub(skip).min(buf.len());
-        buf[..copied].copy_from_slice(&aligned[skip..skip + copied]);
-        Ok(copied)
+        let (start, len) = read_direct_into(file, pos, buf.len(), direct_buf)?;
+        buf[..len].copy_from_slice(&direct_buf[start..start + len]);
+        Ok(len)
     })
 }
 
